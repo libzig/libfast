@@ -1811,6 +1811,49 @@ pub const QuicConnection = struct {
         };
     }
 
+    // --- Path Validation / Connection Migration ---
+
+    /// Initiate path validation by generating a random challenge token.
+    /// The caller must encode and send a PATH_CHALLENGE frame with this data.
+    /// Returns the 8-byte challenge token.
+    pub fn initiatePathValidation(self: *QuicConnection) types_mod.QuicError![8]u8 {
+        const conn = self.internal_conn orelse return types_mod.QuicError.InvalidState;
+        var challenge_data: [8]u8 = undefined;
+        std.crypto.random.bytes(&challenge_data);
+        conn.beginPathValidation(challenge_data);
+        return challenge_data;
+    }
+
+    /// Encode a PATH_CHALLENGE frame for the current pending validation.
+    pub fn encodePathChallenge(self: *QuicConnection, out: []u8) types_mod.QuicError!?usize {
+        const conn = self.internal_conn orelse return types_mod.QuicError.InvalidState;
+        const expected = conn.expected_path_response orelse return null;
+        const frame = frame_mod.PathChallengeFrame{ .data = expected };
+        const len = frame.encode(out) catch return types_mod.QuicError.BufferTooSmall;
+        return len;
+    }
+
+    /// Pop the next pending PATH_RESPONSE frame to send (in reply to a received challenge).
+    pub fn popPathResponseFrame(self: *QuicConnection, out: []u8) types_mod.QuicError!?usize {
+        const conn = self.internal_conn orelse return types_mod.QuicError.InvalidState;
+        const response_data = conn.popPathResponse() orelse return null;
+        const frame = frame_mod.PathResponseFrame{ .data = response_data };
+        const len = frame.encode(out) catch return types_mod.QuicError.BufferTooSmall;
+        return len;
+    }
+
+    /// Check whether the peer has been validated via PATH_RESPONSE.
+    pub fn isPeerPathValidated(self: *const QuicConnection) bool {
+        const conn = self.internal_conn orelse return false;
+        return conn.peer_validated;
+    }
+
+    /// Check whether a path validation is in progress (challenge sent, no response yet).
+    pub fn isPathValidationPending(self: *const QuicConnection) bool {
+        const conn = self.internal_conn orelse return false;
+        return conn.expected_path_response != null;
+    }
+
     /// Close the connection gracefully
     pub fn close(
         self: *QuicConnection,
@@ -6814,4 +6857,87 @@ test "connecting-state legality composes with packet-space rules" {
     try conn.validateFrameAllowedInState(0x01);
     try conn.validateFrameAllowedInPacketSpace(0x1d, .application);
     try conn.validateFrameAllowedInState(0x1d);
+}
+
+test "path validation lifecycle: initiate, encode challenge, respond, validate" {
+    const allocator = std.testing.allocator;
+
+    const config = config_mod.QuicConfig.sshClient("127.0.0.1", "secret");
+    var conn = try QuicConnection.init(allocator, config);
+    defer conn.deinit();
+
+    try conn.connect("127.0.0.1", 4433);
+    conn.internal_conn.?.markEstablished();
+    conn.state = .established;
+
+    // Initially not validated and no pending validation
+    try std.testing.expect(!conn.isPathValidationPending());
+
+    // Initiate path validation
+    const challenge = try conn.initiatePathValidation();
+    try std.testing.expect(conn.isPathValidationPending());
+    try std.testing.expect(!conn.isPeerPathValidated());
+
+    // Encode challenge frame
+    var buf: [16]u8 = undefined;
+    const len = (try conn.encodePathChallenge(&buf)).?;
+    try std.testing.expect(len == 9); // 1 byte type + 8 bytes data
+
+    // Simulate receiving PATH_RESPONSE with matching data
+    const validated = conn.internal_conn.?.onPathResponse(challenge);
+    try std.testing.expect(validated);
+    try std.testing.expect(conn.isPeerPathValidated());
+    try std.testing.expect(!conn.isPathValidationPending());
+}
+
+test "path validation rejects mismatched response" {
+    const allocator = std.testing.allocator;
+
+    const config = config_mod.QuicConfig.sshClient("127.0.0.1", "secret");
+    var conn = try QuicConnection.init(allocator, config);
+    defer conn.deinit();
+
+    try conn.connect("127.0.0.1", 4433);
+    conn.internal_conn.?.markEstablished();
+    conn.state = .established;
+
+    _ = try conn.initiatePathValidation();
+
+    // Wrong response data
+    const wrong_data = [_]u8{0xff} ** 8;
+    const validated = conn.internal_conn.?.onPathResponse(wrong_data);
+    try std.testing.expect(!validated);
+    try std.testing.expect(conn.isPathValidationPending());
+    try std.testing.expect(!conn.isPeerPathValidated());
+}
+
+test "popPathResponseFrame encodes pending response from received challenge" {
+    const allocator = std.testing.allocator;
+
+    const config = config_mod.QuicConfig.sshClient("127.0.0.1", "secret");
+    var conn = try QuicConnection.init(allocator, config);
+    defer conn.deinit();
+
+    try conn.connect("127.0.0.1", 4433);
+    conn.internal_conn.?.markEstablished();
+    conn.state = .established;
+
+    // No pending responses initially
+    var buf: [16]u8 = undefined;
+    try std.testing.expect((try conn.popPathResponseFrame(&buf)) == null);
+
+    // Simulate receiving PATH_CHALLENGE
+    const challenge_data = [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22 };
+    try conn.internal_conn.?.onPathChallenge(challenge_data);
+
+    // Should produce a PATH_RESPONSE frame
+    const len = (try conn.popPathResponseFrame(&buf)).?;
+    try std.testing.expect(len == 9);
+
+    // Decode it to verify the data matches
+    const decoded = try frame_mod.PathResponseFrame.decode(buf[0..len]);
+    try std.testing.expectEqualSlices(u8, &challenge_data, &decoded.frame.data);
+
+    // Queue is now empty
+    try std.testing.expect((try conn.popPathResponseFrame(&buf)) == null);
 }
