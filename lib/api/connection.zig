@@ -956,7 +956,9 @@ pub const QuicConnection = struct {
         };
     }
 
-    /// Start connecting (client only)
+    /// Start connecting to a remote server (client only).
+    /// Binds a local UDP socket and transitions to the connecting state.
+    /// After connect(), call poll() in a loop to drive the handshake.
     pub fn connect(
         self: *QuicConnection,
         remote_address: []const u8,
@@ -1060,7 +1062,9 @@ pub const QuicConnection = struct {
         self.state = .connecting;
     }
 
-    /// Accept incoming connection (server only)
+    /// Start accepting connections on a bind address (server only).
+    /// Binds a local UDP socket and transitions to the connecting state.
+    /// After accept(), call poll() in a loop to process incoming packets.
     pub fn accept(
         self: *QuicConnection,
         bind_address: []const u8,
@@ -1107,7 +1111,8 @@ pub const QuicConnection = struct {
         self.state = .connecting;
     }
 
-    /// Open a new stream
+    /// Open a new QUIC stream. Requires an established connection.
+    /// Returns the stream ID which can be used with streamWrite/streamRead.
     pub fn openStream(
         self: *QuicConnection,
         bidirectional: bool,
@@ -1141,7 +1146,8 @@ pub const QuicConnection = struct {
         return stream_id;
     }
 
-    /// Write data to stream
+    /// Write data to stream. Returns bytes written (may be less than data.len
+    /// due to flow control). Pass .finish to signal end of stream.
     pub fn streamWrite(
         self: *QuicConnection,
         stream_id: types_mod.StreamId,
@@ -1181,7 +1187,8 @@ pub const QuicConnection = struct {
         return written;
     }
 
-    /// Read data from stream
+    /// Read received data from stream into buffer. Returns bytes read.
+    /// Returns StreamClosed when the peer has finished sending.
     pub fn streamRead(
         self: *QuicConnection,
         stream_id: types_mod.StreamId,
@@ -1208,7 +1215,7 @@ pub const QuicConnection = struct {
         return read_count;
     }
 
-    /// Close a stream
+    /// Close a stream with an application error code. Sends RESET_STREAM.
     pub fn closeStream(
         self: *QuicConnection,
         stream_id: types_mod.StreamId,
@@ -1273,7 +1280,9 @@ pub const QuicConnection = struct {
         };
     }
 
-    /// Process I/O and internal state
+    /// Process pending I/O: receive packets, decode frames, update state.
+    /// Call this in a loop after connect()/accept(). Check nextEvent() after
+    /// each poll() to consume connection and stream events.
     pub fn poll(self: *QuicConnection) types_mod.QuicError!void {
         if (self.state == .closed) {
             return types_mod.QuicError.ConnectionClosed;
@@ -1525,7 +1534,8 @@ pub const QuicConnection = struct {
         };
     }
 
-    /// Get next connection event
+    /// Pop the next connection event (stream_opened, stream_readable, closing, etc).
+    /// Returns null when the event queue is empty. Call after poll().
     pub fn nextEvent(self: *QuicConnection) ?types_mod.ConnectionEvent {
         if (self.events.items.len == 0) {
             return null;
@@ -1534,7 +1544,7 @@ pub const QuicConnection = struct {
         return self.events.orderedRemove(0);
     }
 
-    /// Get connection statistics
+    /// Get connection statistics: packets sent/received, bytes, RTT, active streams.
     pub fn getStats(self: *QuicConnection) types_mod.ConnectionStats {
         var stats = types_mod.ConnectionStats{};
         stats.packets_received = self.packets_received;

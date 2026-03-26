@@ -1,8 +1,11 @@
+//! QUIC connection configuration.
+//!
+//! Use QuicConfig.sshClient/sshServer for SSH-over-QUIC mode,
+//! or QuicConfig.tlsClient/tlsServer for standard TLS 1.3 mode.
+
 const std = @import("std");
 const crypto_mod = @import("libsafe").crypto;
 const types = @import("../core/types.zig");
-
-/// QUIC configuration for connection setup
 
 // Re-export QuicMode from core/types.zig to avoid duplication
 pub const QuicMode = types.QuicMode;

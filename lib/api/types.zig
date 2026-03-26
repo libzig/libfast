@@ -1,7 +1,11 @@
+//! Public API types for QUIC connections and streams.
+//!
+//! Defines ConnectionState, StreamState, QuicError, ConnectionEvent,
+//! ConnectionStats, and all configuration enums used by QuicConnection.
+
 const std = @import("std");
 
-/// Public API types for QUIC connections and streams
-/// Connection state
+/// Connection lifecycle state.
 pub const ConnectionState = enum {
     idle, // Initial state
     connecting, // Handshake in progress
