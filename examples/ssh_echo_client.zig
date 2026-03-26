@@ -3,56 +3,71 @@ const libfast = @import("libfast");
 
 /// Minimal SSH/QUIC echo client
 ///
-/// This demonstrates how to:
-/// - Create a QUIC connection in SSH mode
-/// - Connect to a server
-/// - Open a stream
-/// - Send and receive data
+/// Demonstrates:
+/// - Connecting to a server in SSH mode
+/// - Opening a bidirectional stream
+/// - Writing data and reading the echo response
 ///
 /// Usage: zig build run-ssh-client
+/// (requires ssh_echo_server running)
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    std.log.info("SSH/QUIC echo client", .{});
+    std.log.info("Connecting to SSH/QUIC echo server at 127.0.0.1:4433", .{});
 
-    // Configure SSH mode with obfuscation keyword
-    const server_name = "localhost";
-    const obfuscation_keyword = "test-obfuscation-keyword";
+    const config = libfast.QuicConfig.sshClient("127.0.0.1", "test-obfuscation-keyword");
 
-    const config = libfast.QuicConfig.sshClient(server_name, obfuscation_keyword);
-
-    // Create connection
     var conn = try libfast.QuicConnection.init(allocator, config);
     defer conn.deinit();
 
-    std.log.info("Connecting to {s}:4433...", .{server_name});
+    conn.connect("127.0.0.1", 4433) catch |err| {
+        std.log.err("Failed to connect: {}", .{err});
+        return;
+    };
 
-    // Connect to server (TODO: implement connect)
-    // For now, this is a stub showing the intended API
-    // try conn.connect("127.0.0.1:4433");
+    // Poll until connected
+    var connected = false;
+    for (0..100) |_| {
+        conn.poll() catch break;
+        while (conn.nextEvent()) |event| {
+            if (event == .connected) connected = true;
+        }
+        if (connected) break;
+    }
 
-    std.log.info("Note: Full connection handling not yet implemented", .{});
-    std.log.info("This example shows the intended API structure", .{});
+    if (!connected) {
+        std.log.err("Handshake did not complete", .{});
+        return;
+    }
 
-    // Open a stream (TODO: implement openStream)
-    // var stream = try conn.openStream();
+    std.log.info("Connected. Opening stream...", .{});
 
-    // Send test message
-    const message = "Hello, QUIC!";
-    std.log.info("Would send: {s}", .{message});
+    const stream_id = conn.openStream(true) catch |err| {
+        std.log.err("Failed to open stream: {}", .{err});
+        return;
+    };
 
-    // const n = try stream.write(message);
-    // std.log.info("Sent {} bytes", .{n});
+    const message = "Hello from SSH/QUIC client!";
+    _ = conn.streamWrite(stream_id, message, .finish) catch |err| {
+        std.log.err("Failed to write: {}", .{err});
+        return;
+    };
 
-    // Read echo response
-    // var buf: [4096]u8 = undefined;
-    // const received = try stream.read(&buf);
-    // std.log.info("Received: {s}", .{buf[0..received]});
+    std.log.info("Sent: {s}", .{message});
 
-    // Close stream
-    // try stream.close();
+    // Poll for response
+    var buf: [4096]u8 = undefined;
+    for (0..100) |_| {
+        conn.poll() catch break;
+        const n = conn.streamRead(stream_id, &buf) catch continue;
+        if (n > 0) {
+            std.log.info("Received echo: {s}", .{buf[0..n]});
+            break;
+        }
+    }
 
-    std.log.info("Client finished", .{});
+    conn.close(0, "done") catch {};
+    std.log.info("Client done", .{});
 }

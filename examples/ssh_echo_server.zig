@@ -3,11 +3,11 @@ const libfast = @import("libfast");
 
 /// Minimal SSH/QUIC echo server
 ///
-/// This demonstrates how to:
-/// - Create a QUIC connection in SSH mode
-/// - Accept incoming streams
-/// - Read and echo data back
-/// - Handle connection lifecycle
+/// Demonstrates:
+/// - Creating a QUIC connection in SSH mode
+/// - Accepting on a bind address
+/// - Polling for events (stream_opened, stream_readable)
+/// - Reading and echoing data back
 ///
 /// Usage: zig build run-ssh-server
 /// Then connect with: zig build run-ssh-client
@@ -18,64 +18,62 @@ pub fn main() !void {
 
     std.log.info("Starting SSH/QUIC echo server on 127.0.0.1:4433", .{});
 
-    // Configure SSH mode with obfuscation keyword
     const config = libfast.QuicConfig.sshServer("test-obfuscation-keyword");
 
-    // Create connection
     var conn = try libfast.QuicConnection.init(allocator, config);
     defer conn.deinit();
 
-    std.log.info("Server ready, waiting for connections...", .{});
+    conn.accept("127.0.0.1", 4433) catch |err| {
+        std.log.err("Failed to accept: {}", .{err});
+        return;
+    };
 
-    // Accept connection (TODO: implement accept)
-    // For now, this is a stub showing the intended API
-    std.log.info("Note: Full connection handling not yet implemented", .{});
-    std.log.info("This example shows the intended API structure", .{});
+    std.log.info("Server listening, entering event loop...", .{});
 
-    // Event loop (TODO: implement poll)
-    const running = true;
+    var running = true;
     while (running) {
-        // Poll for events
-        // const events = try conn.poll();
-        // for (events) |event| {
-        //     switch (event) {
-        //         .stream_opened => |stream_id| {
-        //             std.log.info("New stream: {}", .{stream_id});
-        //         },
-        //         .stream_readable => |stream_id| {
-        //             try handleStream(&conn, stream_id);
-        //         },
-        //         .closing => {
-        //             running = false;
-        //         },
-        //         else => {},
-        //     }
-        // }
+        conn.poll() catch |err| {
+            std.log.warn("Poll error: {}", .{err});
+            break;
+        };
 
-        // For now, just exit
-        break;
+        while (conn.nextEvent()) |event| {
+            switch (event) {
+                .stream_opened => |stream_id| {
+                    std.log.info("Stream opened: {}", .{stream_id});
+                },
+                .stream_readable => |stream_id| {
+                    handleStream(&conn, stream_id);
+                },
+                .connected => {
+                    std.log.info("Connection established", .{});
+                },
+                .closing => {
+                    std.log.info("Connection closing", .{});
+                    running = false;
+                },
+                else => {},
+            }
+        }
+
+        if (conn.getState() == .closed) break;
     }
 
     std.log.info("Server shutting down", .{});
 }
 
-fn handleStream(conn: *libfast.QuicConnection, stream_id: u64) !void {
-    _ = conn;
-    _ = stream_id;
+fn handleStream(conn: *libfast.QuicConnection, stream_id: u64) void {
+    var buf: [4096]u8 = undefined;
 
-    // TODO: Implement stream handling
-    // Example intended API:
-    //
-    // var stream = try conn.getStream(stream_id);
-    // var buf: [4096]u8 = undefined;
-    //
-    // // Read data
-    // const n = try stream.read(&buf);
-    // if (n == 0) {
-    //     try stream.close();
-    //     return;
-    // }
-    //
-    // // Echo it back
-    // try stream.write(buf[0..n]);
+    const n = conn.streamRead(stream_id, &buf) catch |err| {
+        if (err == libfast.QuicError.StreamClosed) return;
+        std.log.warn("Stream read error: {}", .{err});
+        return;
+    };
+
+    if (n == 0) return;
+
+    _ = conn.streamWrite(stream_id, buf[0..n], .no_finish) catch |err| {
+        std.log.warn("Stream write error: {}", .{err});
+    };
 }

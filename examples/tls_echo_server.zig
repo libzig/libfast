@@ -3,13 +3,16 @@ const libfast = @import("libfast");
 
 /// Minimal TLS/QUIC echo server
 ///
-/// This demonstrates how to:
-/// - Create a QUIC connection in TLS mode
-/// - Use certificates for authentication
-/// - Accept incoming streams
-/// - Read and echo data back
+/// Demonstrates:
+/// - Creating a QUIC connection in TLS 1.3 mode
+/// - Accepting on a bind address
+/// - Event-driven stream handling
 ///
 /// Usage: zig build run-tls-server
+/// Then connect with: zig build run-tls-client
+///
+/// Note: requires certificate and private key for production use.
+/// This example uses placeholder values.
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -17,51 +20,62 @@ pub fn main() !void {
 
     std.log.info("Starting TLS/QUIC echo server on 127.0.0.1:4434", .{});
 
-    // Configure TLS mode (certificate and key would be loaded from files)
-    const certificate = ""; // TODO: Load from file
-    const private_key = ""; // TODO: Load from file
+    const config = libfast.QuicConfig.tlsServer("", "");
 
-    const config = libfast.QuicConfig.tlsServer(certificate, private_key);
-
-    // Create connection
     var conn = try libfast.QuicConnection.init(allocator, config);
     defer conn.deinit();
 
-    std.log.info("Server ready, waiting for connections...", .{});
-    std.log.info("Note: Full TLS handshake not yet implemented", .{});
-    std.log.info("This example shows the intended API structure", .{});
+    conn.accept("127.0.0.1", 4434) catch |err| {
+        std.log.err("Failed to accept: {}", .{err});
+        return;
+    };
 
-    // Event loop (same as SSH mode)
-    const running = true;
+    std.log.info("Server listening, entering event loop...", .{});
+
+    var running = true;
     while (running) {
-        // Poll for events
-        // const events = try conn.poll();
-        // for (events) |event| {
-        //     switch (event) {
-        //         .stream_opened => |stream_id| {
-        //             std.log.info("New stream: {}", .{stream_id});
-        //         },
-        //         .stream_readable => |stream_id| {
-        //             try handleStream(&conn, stream_id);
-        //         },
-        //         .closing => {
-        //             running = false;
-        //         },
-        //         else => {},
-        //     }
-        // }
+        conn.poll() catch |err| {
+            std.log.warn("Poll error: {}", .{err});
+            break;
+        };
 
-        // For now, just exit
-        break;
+        while (conn.nextEvent()) |event| {
+            switch (event) {
+                .stream_opened => |stream_id| {
+                    std.log.info("Stream opened: {}", .{stream_id});
+                },
+                .stream_readable => |stream_id| {
+                    handleStream(&conn, stream_id);
+                },
+                .connected => {
+                    std.log.info("TLS connection established", .{});
+                },
+                .closing => {
+                    std.log.info("Connection closing", .{});
+                    running = false;
+                },
+                else => {},
+            }
+        }
+
+        if (conn.getState() == .closed) break;
     }
 
     std.log.info("Server shutting down", .{});
 }
 
-fn handleStream(conn: *libfast.QuicConnection, stream_id: u64) !void {
-    _ = conn;
-    _ = stream_id;
+fn handleStream(conn: *libfast.QuicConnection, stream_id: u64) void {
+    var buf: [4096]u8 = undefined;
 
-    // Same stream handling as SSH mode
-    // The crypto layer is abstracted, so stream I/O is identical
+    const n = conn.streamRead(stream_id, &buf) catch |err| {
+        if (err == libfast.QuicError.StreamClosed) return;
+        std.log.warn("Stream read error: {}", .{err});
+        return;
+    };
+
+    if (n == 0) return;
+
+    _ = conn.streamWrite(stream_id, buf[0..n], .no_finish) catch |err| {
+        std.log.warn("Stream write error: {}", .{err});
+    };
 }

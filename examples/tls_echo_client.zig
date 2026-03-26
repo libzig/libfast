@@ -3,52 +3,71 @@ const libfast = @import("libfast");
 
 /// Minimal TLS/QUIC echo client
 ///
-/// This demonstrates how to:
-/// - Create a QUIC connection in TLS mode
-/// - Connect with TLS 1.3 handshake
-/// - Open a stream
-/// - Send and receive data
+/// Demonstrates:
+/// - Connecting to a server in TLS 1.3 mode
+/// - Opening a stream and sending data
+/// - Reading the echo response
 ///
 /// Usage: zig build run-tls-client
+/// (requires tls_echo_server running)
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    std.log.info("TLS/QUIC echo client", .{});
+    std.log.info("Connecting to TLS/QUIC echo server at 127.0.0.1:4434", .{});
 
-    // Configure TLS mode
-    const server_name = "localhost";
-    const config = libfast.QuicConfig.tlsClient(server_name);
+    const config = libfast.QuicConfig.tlsClient("localhost");
 
-    // Create connection
     var conn = try libfast.QuicConnection.init(allocator, config);
     defer conn.deinit();
 
-    std.log.info("Connecting to {s}:4434...", .{server_name});
-    std.log.info("Note: Full TLS handshake not yet implemented", .{});
-    std.log.info("This example shows the intended API structure", .{});
+    conn.connect("127.0.0.1", 4434) catch |err| {
+        std.log.err("Failed to connect: {}", .{err});
+        return;
+    };
 
-    // Connect to server (TODO: implement connect)
-    // try conn.connect("127.0.0.1:4434");
+    // Poll until connected
+    var connected = false;
+    for (0..100) |_| {
+        conn.poll() catch break;
+        while (conn.nextEvent()) |event| {
+            if (event == .connected) connected = true;
+        }
+        if (connected) break;
+    }
 
-    // Open a stream (TODO: implement openStream)
-    // var stream = try conn.openStream();
+    if (!connected) {
+        std.log.err("TLS handshake did not complete", .{});
+        return;
+    }
 
-    // Send test message
-    const message = "Hello, TLS/QUIC!";
-    std.log.info("Would send: {s}", .{message});
+    std.log.info("Connected via TLS. Opening stream...", .{});
 
-    // const n = try stream.write(message);
-    // std.log.info("Sent {} bytes", .{n});
+    const stream_id = conn.openStream(true) catch |err| {
+        std.log.err("Failed to open stream: {}", .{err});
+        return;
+    };
 
-    // Read echo response
-    // var buf: [4096]u8 = undefined;
-    // const received = try stream.read(&buf);
-    // std.log.info("Received: {s}", .{buf[0..received]});
+    const message = "Hello from TLS/QUIC client!";
+    _ = conn.streamWrite(stream_id, message, .finish) catch |err| {
+        std.log.err("Failed to write: {}", .{err});
+        return;
+    };
 
-    // Close stream
-    // try stream.close();
+    std.log.info("Sent: {s}", .{message});
 
-    std.log.info("Client finished", .{});
+    // Poll for response
+    var buf: [4096]u8 = undefined;
+    for (0..100) |_| {
+        conn.poll() catch break;
+        const n = conn.streamRead(stream_id, &buf) catch continue;
+        if (n > 0) {
+            std.log.info("Received echo: {s}", .{buf[0..n]});
+            break;
+        }
+    }
+
+    conn.close(0, "done") catch {};
+    std.log.info("Client done", .{});
 }
