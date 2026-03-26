@@ -23,10 +23,13 @@ jobs:
         with:
           version: ${{ matrix.zig-version }}
 
-      - name: Run test gate
+      - name: Run unit tests
         run: zig build test --summary all
 
-      - name: Run release build gate
+      - name: Run dual-mode regression tests
+        run: zig build test-dual-mode-regression --summary all
+
+      - name: Run release build
         run: zig build -Doptimize=ReleaseFast
 
   interop-matrix:
