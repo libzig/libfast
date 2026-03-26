@@ -896,3 +896,83 @@ test "stream flow control" {
     const written = try stream.write(large_data);
     try std.testing.expectEqual(@as(usize, 10), written); // Should only write 10 bytes
 }
+
+test "stream receive reassembles multiple non-contiguous gaps" {
+    const allocator = std.testing.allocator;
+
+    var stream = Stream.init(allocator, 0, 1024);
+    defer stream.deinit();
+
+    // Deliver chunks 2, 4, 3, 1 (out of order with multiple gaps)
+    try stream.appendRecvData("CC", 4, false); // gap at 0..4
+    try stream.appendRecvData("EE", 8, false); // gap at 6..8
+    try stream.appendRecvData("DD", 6, false); // fills gap at 6..8
+    try stream.appendRecvData("BB", 2, false); // gap still at 0..2
+
+    // Nothing readable yet (gap at 0..2)
+    try std.testing.expectEqual(@as(u64, 0), stream.recv_offset);
+
+    // Fill the first gap
+    try stream.appendRecvData("AA", 0, false);
+
+    // All data should now be contiguous and delivered
+    try std.testing.expectEqual(@as(u64, 10), stream.recv_offset);
+
+    var buf: [32]u8 = undefined;
+    const n = try stream.read(&buf);
+    try std.testing.expectEqualStrings("AABBCCDDEE", buf[0..n]);
+}
+
+test "stream receive fills gaps in reverse order" {
+    const allocator = std.testing.allocator;
+
+    var stream = Stream.init(allocator, 0, 1024);
+    defer stream.deinit();
+
+    try stream.appendRecvData("D", 3, false);
+    try stream.appendRecvData("C", 2, false);
+    try stream.appendRecvData("B", 1, false);
+    try stream.appendRecvData("A", 0, false);
+
+    try std.testing.expectEqual(@as(u64, 4), stream.recv_offset);
+
+    var buf: [8]u8 = undefined;
+    const n = try stream.read(&buf);
+    try std.testing.expectEqualStrings("ABCD", buf[0..n]);
+}
+
+test "stream receive handles FIN with outstanding gap" {
+    const allocator = std.testing.allocator;
+
+    var stream = Stream.init(allocator, 0, 1024);
+    defer stream.deinit();
+
+    // Receive last chunk with FIN, but gap at 0..3
+    try stream.appendRecvData("end", 3, true);
+    try std.testing.expectEqual(@as(?u64, 6), stream.final_size);
+    try std.testing.expect(stream.fin_received);
+    try std.testing.expectEqual(@as(u64, 0), stream.recv_offset);
+
+    // Fill the gap
+    try stream.appendRecvData("beg", 0, false);
+    try std.testing.expectEqual(@as(u64, 6), stream.recv_offset);
+    try std.testing.expectEqual(types.StreamRecvState.size_known, stream.recv_state);
+
+    var buf: [16]u8 = undefined;
+    const n = try stream.read(&buf);
+    try std.testing.expectEqualStrings("begend", buf[0..n]);
+}
+
+test "stream receive handles zero-length FIN" {
+    const allocator = std.testing.allocator;
+
+    var stream = Stream.init(allocator, 0, 1024);
+    defer stream.deinit();
+
+    try stream.appendRecvData("data", 0, false);
+    try stream.appendRecvData("", 4, true);
+
+    try std.testing.expectEqual(@as(?u64, 4), stream.final_size);
+    try std.testing.expect(stream.fin_received);
+    try std.testing.expectEqual(types.StreamRecvState.size_known, stream.recv_state);
+}
