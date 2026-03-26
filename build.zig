@@ -60,6 +60,34 @@ pub fn build(b: *std.Build) void {
     const dual_mode_step = b.step("test-dual-mode-regression", "Run paired TLS/SSH regression tests");
     dual_mode_step.dependOn(&run_dual_mode_tests.step);
 
+    // Benchmarks
+    const bench_module = b.createModule(.{
+        .root_source_file = b.path("bench/throughput.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    bench_module.addImport("libfast", libfast_module);
+
+    const bench_exe = b.addExecutable(.{
+        .name = "bench-throughput",
+        .root_module = bench_module,
+    });
+    b.installArtifact(bench_exe);
+
+    const run_bench = b.addRunArtifact(bench_exe);
+    const bench_step = b.step("bench", "Run performance benchmarks");
+    bench_step.dependOn(&run_bench.step);
+
+    const bench_test = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/throughput.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "libfast", .module = libfast_module }},
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(bench_test).step);
+
     // Examples
 
     // SSH echo server
