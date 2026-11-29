@@ -174,8 +174,8 @@ test "PacketProtection - encrypt and decrypt" {
     const allocator = testing.allocator;
 
     // SSH-derived secrets (simulated)
-    const client_secret = [_]u8{0xAA} ** 32;
-    const server_secret = [_]u8{0xBB} ** 32;
+    const client_secret: [32]u8 = @splat(0xAA);
+    const server_secret: [32]u8 = @splat(0xBB);
 
     // Client encrypts, server decrypts
     const client_crypto = PacketProtection.init(client_secret, server_secret, false);
@@ -214,8 +214,8 @@ test "PacketProtection - authentication failure" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
-    const client_secret = [_]u8{0xCC} ** 32;
-    const server_secret = [_]u8{0xDD} ** 32;
+    const client_secret: [32]u8 = @splat(0xCC);
+    const server_secret: [32]u8 = @splat(0xDD);
 
     const client_crypto = PacketProtection.init(client_secret, server_secret, false);
     const server_crypto = PacketProtection.init(client_secret, server_secret, true);
@@ -252,8 +252,8 @@ test "PacketProtection - different packet numbers" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
-    const client_secret = [_]u8{0x11} ** 32;
-    const server_secret = [_]u8{0x22} ** 32;
+    const client_secret: [32]u8 = @splat(0x11);
+    const server_secret: [32]u8 = @splat(0x22);
 
     const client_crypto = PacketProtection.init(client_secret, server_secret, false);
     const server_crypto = PacketProtection.init(client_secret, server_secret, true);

@@ -137,11 +137,11 @@ pub const Connection = struct {
             .largest_acked = 0,
             .loss_detection = loss_detection.LossDetection.init(allocator),
             .congestion_controller = congestion.CongestionController.init(1200),
-            .retransmission_queue = .{},
+            .retransmission_queue = .empty,
             .pto_count = 0,
             .next_pto_at = null,
             .expected_path_response = null,
-            .pending_path_responses = .{},
+            .pending_path_responses = .empty,
             .max_data_local = params.initial_max_data,
             .max_data_remote = params.initial_max_data,
             .data_sent = 0,
@@ -150,21 +150,21 @@ pub const Connection = struct {
             .peer_stream_data_blocked_max = 0,
             .peer_streams_blocked_bidi_max = 0,
             .peer_streams_blocked_uni_max = 0,
-            .peer_connection_ids = .{},
+            .peer_connection_ids = .empty,
             .peer_retire_prior_to = 0,
             .peer_max_cid_sequence = 0,
-            .pending_retire_connection_ids = .{},
-            .local_connection_ids = .{},
+            .pending_retire_connection_ids = .empty,
+            .local_connection_ids = .empty,
             .local_next_cid_sequence = 0,
             .local_retire_prior_to = 0,
-            .pending_new_connection_ids = .{},
+            .pending_new_connection_ids = .empty,
             .allocator = allocator,
         };
 
         try conn.local_connection_ids.append(allocator, .{
             .sequence_number = 0,
             .connection_id = local_conn_id,
-            .stateless_reset_token = [_]u8{0} ** 16,
+            .stateless_reset_token = @splat(0),
         });
         conn.local_next_cid_sequence = 1;
 
@@ -208,11 +208,11 @@ pub const Connection = struct {
             .largest_acked = 0,
             .loss_detection = loss_detection.LossDetection.init(allocator),
             .congestion_controller = congestion.CongestionController.init(1200),
-            .retransmission_queue = .{},
+            .retransmission_queue = .empty,
             .pto_count = 0,
             .next_pto_at = null,
             .expected_path_response = null,
-            .pending_path_responses = .{},
+            .pending_path_responses = .empty,
             .max_data_local = params.initial_max_data,
             .max_data_remote = params.initial_max_data,
             .data_sent = 0,
@@ -221,21 +221,21 @@ pub const Connection = struct {
             .peer_stream_data_blocked_max = 0,
             .peer_streams_blocked_bidi_max = 0,
             .peer_streams_blocked_uni_max = 0,
-            .peer_connection_ids = .{},
+            .peer_connection_ids = .empty,
             .peer_retire_prior_to = 0,
             .peer_max_cid_sequence = 0,
-            .pending_retire_connection_ids = .{},
-            .local_connection_ids = .{},
+            .pending_retire_connection_ids = .empty,
+            .local_connection_ids = .empty,
             .local_next_cid_sequence = 0,
             .local_retire_prior_to = 0,
-            .pending_new_connection_ids = .{},
+            .pending_new_connection_ids = .empty,
             .allocator = allocator,
         };
 
         try conn.local_connection_ids.append(allocator, .{
             .sequence_number = 0,
             .connection_id = local_conn_id,
-            .stateless_reset_token = [_]u8{0} ** 16,
+            .stateless_reset_token = @splat(0),
         });
         conn.local_next_cid_sequence = 1;
 
@@ -988,13 +988,13 @@ pub const ConnectionManager = struct {
 
     /// Remove all closed connections
     pub fn removeClosedConnections(self: *ConnectionManager) !void {
-        var to_remove = std.ArrayList(u64).init(self.allocator);
-        defer to_remove.deinit();
+        var to_remove: std.ArrayList(u64) = .empty;
+        defer to_remove.deinit(self.allocator);
 
         var it = self.connections.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.isClosed()) {
-                try to_remove.append(entry.key_ptr.*);
+                try to_remove.append(self.allocator, entry.key_ptr.*);
             }
         }
 
@@ -1329,8 +1329,8 @@ test "connection tracks NEW_CONNECTION_ID and retire_prior_to" {
     const cid0 = try ConnectionId.init(&[_]u8{ 10, 11, 12, 13 });
     const cid1 = try ConnectionId.init(&[_]u8{ 20, 21, 22, 23 });
 
-    try std.testing.expect(try conn.onNewConnectionId(0, 0, cid0, [_]u8{1} ** 16));
-    try std.testing.expect(try conn.onNewConnectionId(1, 1, cid1, [_]u8{2} ** 16));
+    try std.testing.expect(try conn.onNewConnectionId(0, 0, cid0, @splat(1)));
+    try std.testing.expect(try conn.onNewConnectionId(1, 1, cid1, @splat(2)));
 
     // seq 0 is now retired by retire_prior_to=1
     const retired = conn.popRetireConnectionId();
@@ -1348,7 +1348,7 @@ test "connection rejects invalid NEW_CONNECTION_ID retire ordering" {
     defer conn.deinit();
 
     const cid = try ConnectionId.init(&[_]u8{ 10, 11, 12, 13 });
-    try std.testing.expect(!(try conn.onNewConnectionId(1, 2, cid, [_]u8{1} ** 16)));
+    try std.testing.expect(!(try conn.onNewConnectionId(1, 2, cid, @splat(1))));
 }
 
 test "connection validates RETIRE_CONNECTION_ID sequence bounds" {
@@ -1361,7 +1361,7 @@ test "connection validates RETIRE_CONNECTION_ID sequence bounds" {
     defer conn.deinit();
 
     const cid = try ConnectionId.init(&[_]u8{ 10, 11, 12, 13 });
-    try std.testing.expect(try conn.onNewConnectionId(3, 0, cid, [_]u8{1} ** 16));
+    try std.testing.expect(try conn.onNewConnectionId(3, 0, cid, @splat(1)));
 
     try std.testing.expect(conn.onRetireConnectionId(3));
     try std.testing.expect(!conn.onRetireConnectionId(9));
@@ -1383,8 +1383,8 @@ test "connection enforces peer active_connection_id_limit" {
     const cid1 = try ConnectionId.init(&[_]u8{ 9, 9, 9, 1 });
     const cid2 = try ConnectionId.init(&[_]u8{ 9, 9, 9, 2 });
 
-    try std.testing.expect(try conn.onNewConnectionId(1, 0, cid1, [_]u8{1} ** 16));
-    try std.testing.expect(!(try conn.onNewConnectionId(2, 0, cid2, [_]u8{2} ** 16)));
+    try std.testing.expect(try conn.onNewConnectionId(1, 0, cid1, @splat(1)));
+    try std.testing.expect(!(try conn.onNewConnectionId(2, 0, cid2, @splat(2))));
     try std.testing.expectEqual(@as(usize, 1), conn.peer_connection_ids.items.len);
 }
 
@@ -1401,7 +1401,7 @@ test "connection rejects duplicate stateless reset token across peer CIDs" {
     remote.active_connection_id_limit = 8;
     conn.setRemoteParams(remote);
 
-    const token = [_]u8{9} ** 16;
+    const token: [16]u8 = @splat(9);
     const cid1 = try ConnectionId.init(&[_]u8{ 8, 8, 8, 1 });
     const cid2 = try ConnectionId.init(&[_]u8{ 8, 8, 8, 2 });
 
@@ -1428,12 +1428,12 @@ test "connection deduplicates pending retire IDs from repeated retire_prior_to" 
     const cid2 = try ConnectionId.init(&[_]u8{ 7, 7, 7, 2 });
     const cid3 = try ConnectionId.init(&[_]u8{ 7, 7, 7, 3 });
 
-    try std.testing.expect(try conn.onNewConnectionId(0, 0, cid0, [_]u8{1} ** 16));
-    try std.testing.expect(try conn.onNewConnectionId(1, 0, cid1, [_]u8{2} ** 16));
-    try std.testing.expect(try conn.onNewConnectionId(2, 2, cid2, [_]u8{3} ** 16));
+    try std.testing.expect(try conn.onNewConnectionId(0, 0, cid0, @splat(1)));
+    try std.testing.expect(try conn.onNewConnectionId(1, 0, cid1, @splat(2)));
+    try std.testing.expect(try conn.onNewConnectionId(2, 2, cid2, @splat(3)));
 
     // Repeating retire_prior_to boundary should not duplicate retire queue entries.
-    try std.testing.expect(try conn.onNewConnectionId(3, 2, cid3, [_]u8{4} ** 16));
+    try std.testing.expect(try conn.onNewConnectionId(3, 2, cid3, @splat(4)));
 
     try std.testing.expectEqual(@as(?u64, 0), conn.popRetireConnectionId());
     try std.testing.expectEqual(@as(?u64, 1), conn.popRetireConnectionId());
@@ -1454,11 +1454,11 @@ test "connection deduplicates retire queue for sequence below retire_prior_to" {
     conn.setRemoteParams(remote);
 
     const cid3 = try ConnectionId.init(&[_]u8{ 8, 8, 8, 3 });
-    try std.testing.expect(try conn.onNewConnectionId(3, 3, cid3, [_]u8{5} ** 16));
+    try std.testing.expect(try conn.onNewConnectionId(3, 3, cid3, @splat(5)));
 
     const stale_cid = try ConnectionId.init(&[_]u8{ 8, 8, 8, 1 });
-    try std.testing.expect(try conn.onNewConnectionId(1, 1, stale_cid, [_]u8{6} ** 16));
-    try std.testing.expect(try conn.onNewConnectionId(1, 1, stale_cid, [_]u8{6} ** 16));
+    try std.testing.expect(try conn.onNewConnectionId(1, 1, stale_cid, @splat(6)));
+    try std.testing.expect(try conn.onNewConnectionId(1, 1, stale_cid, @splat(6)));
 
     try std.testing.expectEqual(@as(?u64, 1), conn.popRetireConnectionId());
     try std.testing.expectEqual(@as(?u64, null), conn.popRetireConnectionId());
@@ -1474,7 +1474,7 @@ test "connection queues local NEW_CONNECTION_ID entries" {
     defer conn.deinit();
 
     const cid1 = try ConnectionId.init(&[_]u8{ 9, 9, 9, 9 });
-    const seq1 = try conn.queueNewConnectionId(cid1, [_]u8{4} ** 16);
+    const seq1 = try conn.queueNewConnectionId(cid1, @splat(4));
     try std.testing.expectEqual(@as(u64, 1), seq1);
 
     const latest = conn.latestLocalConnectionId();
@@ -1504,7 +1504,7 @@ test "connection local retire_prior_to advances monotonically" {
     conn.advanceLocalRetirePriorTo(2);
     try std.testing.expectEqual(@as(u64, 0), conn.localRetirePriorTo());
 
-    _ = try conn.queueNewConnectionId(try ConnectionId.init(&[_]u8{ 9, 9, 9, 9 }), [_]u8{1} ** 16);
+    _ = try conn.queueNewConnectionId(try ConnectionId.init(&[_]u8{ 9, 9, 9, 9 }), @splat(1));
     conn.advanceLocalRetirePriorTo(1);
     try std.testing.expectEqual(@as(u64, 1), conn.localRetirePriorTo());
 
@@ -1526,14 +1526,14 @@ test "connection pending CID flags reflect queue state" {
 
     const cid0 = try ConnectionId.init(&[_]u8{ 9, 9, 9, 1 });
     const cid1 = try ConnectionId.init(&[_]u8{ 9, 9, 9, 2 });
-    try std.testing.expect(try conn.onNewConnectionId(0, 0, cid0, [_]u8{1} ** 16));
-    try std.testing.expect(try conn.onNewConnectionId(1, 1, cid1, [_]u8{2} ** 16));
+    try std.testing.expect(try conn.onNewConnectionId(0, 0, cid0, @splat(1)));
+    try std.testing.expect(try conn.onNewConnectionId(1, 1, cid1, @splat(2)));
     try std.testing.expect(conn.hasPendingRetireConnectionId());
 
     _ = conn.popRetireConnectionId();
     try std.testing.expect(!conn.hasPendingRetireConnectionId());
 
-    _ = try conn.queueNewConnectionId(try ConnectionId.init(&[_]u8{ 7, 7, 7, 7 }), [_]u8{3} ** 16);
+    _ = try conn.queueNewConnectionId(try ConnectionId.init(&[_]u8{ 7, 7, 7, 7 }), @splat(3));
     try std.testing.expect(conn.hasPendingNewConnectionId());
 
     _ = conn.popPendingNewConnectionId();

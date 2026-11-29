@@ -40,7 +40,7 @@ fn build_tls_server_hello_for_tests(
         },
     };
 
-    const random: [32]u8 = [_]u8{61} ** 32;
+    const random: [32]u8 = @splat(61);
     const server_hello = libfast.tls_handshake.ServerHello{
         .random = random,
         .cipher_suite = libfast.tls_handshake.TLS_AES_128_GCM_SHA256,

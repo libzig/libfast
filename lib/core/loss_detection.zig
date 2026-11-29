@@ -140,7 +140,7 @@ pub const SpaceDetectionState = struct {
             .largest_acked = null,
             .time_of_last_ack_eliciting_packet = null,
             .loss_time = null,
-            .sent_packets = .{},
+            .sent_packets = .empty,
         };
     }
 
@@ -190,7 +190,7 @@ pub const SpaceDetectionState = struct {
         allocator: std.mem.Allocator,
         packet_numbers: []const types.PacketNumber,
     ) !std.ArrayList(SentPacket) {
-        var acked_packets: std.ArrayList(SentPacket) = .{};
+        var acked_packets: std.ArrayList(SentPacket) = .empty;
 
         for (packet_numbers) |packet_number| {
             if (try self.onAckReceived(allocator, packet_number)) |acked| {
@@ -209,7 +209,7 @@ pub const SpaceDetectionState = struct {
         loss_threshold: u64,
         loss_delay: u64,
     ) !std.ArrayList(SentPacket) {
-        var lost_packets: std.ArrayList(SentPacket) = .{};
+        var lost_packets: std.ArrayList(SentPacket) = .empty;
 
         if (self.largest_acked == null) {
             return lost_packets;

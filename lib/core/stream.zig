@@ -36,8 +36,8 @@ pub const Stream = struct {
             .read_offset = 0,
             .max_stream_data_local = max_stream_data,
             .max_stream_data_remote = max_stream_data,
-            .send_buffer = .{},
-            .recv_buffer = .{},
+            .send_buffer = .empty,
+            .recv_buffer = .empty,
             .recv_chunks = BufferedChunkMap.init(allocator),
             .fin_sent = false,
             .fin_received = false,
@@ -308,7 +308,7 @@ pub const Stream = struct {
         }
 
         // Drop stale buffered chunks now fully covered by contiguous data.
-        var stale_offsets = std.ArrayList(u64){};
+        var stale_offsets: std.ArrayList(u64) = .empty;
         defer stale_offsets.deinit(self.allocator);
 
         var it = self.recv_chunks.iterator();
@@ -597,13 +597,13 @@ pub const StreamManager = struct {
 
     /// Remove closed streams
     pub fn removeClosedStreams(self: *StreamManager) !void {
-        var to_remove = std.ArrayList(StreamId).init(self.allocator);
-        defer to_remove.deinit();
+        var to_remove: std.ArrayList(StreamId) = .empty;
+        defer to_remove.deinit(self.allocator);
 
         var it = self.streams.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.isClosed()) {
-                try to_remove.append(entry.key_ptr.*);
+                try to_remove.append(self.allocator, entry.key_ptr.*);
             }
         }
 
