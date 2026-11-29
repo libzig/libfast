@@ -50,7 +50,7 @@ pub const QuicStream = struct {
         allocator: std.mem.Allocator,
         max_size: usize,
     ) types_mod.QuicError![]u8 {
-        var data: std.ArrayList(u8) = .{};
+        var data: std.ArrayList(u8) = .empty;
         errdefer data.deinit(allocator);
 
         var buffer: [4096]u8 = undefined;

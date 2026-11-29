@@ -1175,7 +1175,7 @@ test "new connection id frame encode/decode" {
         .sequence_number = 3,
         .retire_prior_to = 2,
         .connection_id = cid,
-        .stateless_reset_token = [_]u8{9} ** 16,
+        .stateless_reset_token = @splat(9),
     };
     const len = try frame.encode(&buf);
 
@@ -1421,7 +1421,7 @@ test "new connection id decode rejects invalid cid lengths" {
         .sequence_number = 1,
         .retire_prior_to = 0,
         .connection_id = cid,
-        .stateless_reset_token = [_]u8{0xaa} ** 16,
+        .stateless_reset_token = @splat(0xaa),
     };
     const len = try frame.encode(&buf);
 
@@ -1444,7 +1444,7 @@ test "new connection id decode rejects truncated reset token" {
         .sequence_number = 2,
         .retire_prior_to = 0,
         .connection_id = cid,
-        .stateless_reset_token = [_]u8{0xbb} ** 16,
+        .stateless_reset_token = @splat(0xbb),
     };
 
     const len = try frame.encode(&buf);
@@ -1458,7 +1458,7 @@ test "new connection id decode rejects lsquic-style prefix truncation matrix" {
         .sequence_number = 9,
         .retire_prior_to = 3,
         .connection_id = cid,
-        .stateless_reset_token = [_]u8{0xCC} ** 16,
+        .stateless_reset_token = @splat(0xCC),
     };
 
     const len = try frame.encode(&buf);

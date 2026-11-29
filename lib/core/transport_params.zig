@@ -121,7 +121,7 @@ pub const TransportParams = struct {
 
     /// Encode transport parameters
     pub fn encode(self: TransportParams, allocator: std.mem.Allocator) TransportParamsError![]u8 {
-        var buf: std.ArrayList(u8) = .{};
+        var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(allocator);
 
         // Helper to encode a u64 parameter

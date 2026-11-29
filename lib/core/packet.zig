@@ -795,13 +795,13 @@ test "long header decode rejects oversized CID lengths" {
     const len = try header.encode(&buf);
 
     // Oversized DCID length (> 20).
-    var bad_dcid = [_]u8{0} ** 256;
+    var bad_dcid: [256]u8 = @splat(0);
     @memcpy(bad_dcid[0..len], buf[0..len]);
     bad_dcid[5] = 21;
     try std.testing.expectError(error.ConnectionIdTooLong, LongHeader.decode(bad_dcid[0..64]));
 
     // Oversized SCID length (> 20). Keep DCID valid.
-    var bad_scid = [_]u8{0} ** 256;
+    var bad_scid: [256]u8 = @splat(0);
     @memcpy(bad_scid[0..len], buf[0..len]);
     bad_scid[5] = 4;
     bad_scid[10] = 21;
@@ -840,7 +840,7 @@ test "long header decode lsquic-style truncation corpus" {
 }
 
 test "short header decode rejects oversized CID length hint" {
-    var buf: [64]u8 = [_]u8{0} ** 64;
+    var buf: [64]u8 = @splat(0);
     buf[0] = 0x40; // short header + fixed bit + pn_len=1
     buf[22] = 0x01; // packet number byte after 21-byte DCID
 

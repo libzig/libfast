@@ -10,7 +10,7 @@ pub const ConnectionId = struct {
 
     pub fn init(bytes: []const u8) !ConnectionId {
         if (bytes.len > 20) return error.ConnectionIdTooLong;
-        var cid = ConnectionId{ .data = [_]u8{0} ** 20, .len = @intCast(bytes.len) };
+        var cid = ConnectionId{ .data = @splat(0), .len = @intCast(bytes.len) };
         @memcpy(cid.data[0..bytes.len], bytes);
         return cid;
     }

@@ -142,11 +142,11 @@ test "poll detects stateless reset before header decode succeeds" {
     defer sender.close();
     const local_addr = try conn.socket.?.getLocalAddress();
 
-    var packet_buf: [32]u8 = [_]u8{0} ** 32;
+    var packet_buf: [32]u8 = @splat(0);
     packet_buf[0] = 0x43;
 
     const reset_token = [_]u8{ 0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
-    @memcpy(packet_buf[1..16], &[_]u8{0} ** 15);
+    @memset(packet_buf[1..16], 0);
     @memcpy(packet_buf[16..32], &reset_token);
 
     _ = try sender.sendTo(packet_buf[0..32], local_addr);
@@ -232,7 +232,7 @@ test "poll routes NEW_CONNECTION_ID frame and tracks peer CID" {
         .sequence_number = 1,
         .retire_prior_to = 0,
         .connection_id = new_cid,
-        .stateless_reset_token = [_]u8{7} ** 16,
+        .stateless_reset_token = @splat(7),
     };
     packet_len += try frame.encode(packet_buf[packet_len..]);
 
@@ -277,7 +277,7 @@ test "poll rejects invalid NEW_CONNECTION_ID retire_prior_to ordering" {
         .sequence_number = 1,
         .retire_prior_to = 2,
         .connection_id = cid,
-        .stateless_reset_token = [_]u8{1} ** 16,
+        .stateless_reset_token = @splat(1),
     };
     packet_len += try frame.encode(packet_buf[packet_len..]);
 
@@ -318,7 +318,7 @@ test "poll rejects NEW_CONNECTION_ID frames exceeding active_connection_id_limit
         .sequence_number = 1,
         .retire_prior_to = 0,
         .connection_id = cid1,
-        .stateless_reset_token = [_]u8{1} ** 16,
+        .stateless_reset_token = @splat(1),
     };
     payload_len += try frame1.encode(payload[payload_len..]);
 
@@ -326,7 +326,7 @@ test "poll rejects NEW_CONNECTION_ID frames exceeding active_connection_id_limit
         .sequence_number = 2,
         .retire_prior_to = 0,
         .connection_id = cid2,
-        .stateless_reset_token = [_]u8{2} ** 16,
+        .stateless_reset_token = @splat(2),
     };
     payload_len += try frame2.encode(payload[payload_len..]);
 
@@ -349,7 +349,7 @@ test "poll rejects NEW_CONNECTION_ID with duplicate stateless reset token" {
     remote.active_connection_id_limit = 8;
     conn.internal_conn.?.setRemoteParams(remote);
 
-    const token = [_]u8{9} ** 16;
+    const token: [16]u8 = @splat(9);
     const cid1 = try core_types.ConnectionId.init(&[_]u8{ 8, 8, 8, 1 });
     const cid2 = try core_types.ConnectionId.init(&[_]u8{ 8, 8, 8, 2 });
 
@@ -439,7 +439,7 @@ test "poll deduplicates retire queue for repeated stale NEW_CONNECTION_ID" {
         .sequence_number = 3,
         .retire_prior_to = 3,
         .connection_id = fresh_cid,
-        .stateless_reset_token = [_]u8{3} ** 16,
+        .stateless_reset_token = @splat(3),
     };
     packet_len += try fresh.encode(packet_buf[packet_len..]);
     _ = try sender.sendTo(packet_buf[0..packet_len], local_addr);
@@ -452,7 +452,7 @@ test "poll deduplicates retire queue for repeated stale NEW_CONNECTION_ID" {
         .sequence_number = 1,
         .retire_prior_to = 1,
         .connection_id = stale_cid,
-        .stateless_reset_token = [_]u8{4} ** 16,
+        .stateless_reset_token = @splat(4),
     };
     packet_len += try stale.encode(packet_buf[packet_len..]);
     _ = try sender.sendTo(packet_buf[0..packet_len], local_addr);
@@ -511,7 +511,7 @@ test "poll queues RETIRE_CONNECTION_ID sequence and API can pop it" {
         .sequence_number = 0,
         .retire_prior_to = 0,
         .connection_id = cid0,
-        .stateless_reset_token = [_]u8{2} ** 16,
+        .stateless_reset_token = @splat(2),
     };
     packet_len_a += try frame0.encode(packet_buf_a[packet_len_a..]);
     _ = try sender.sendTo(packet_buf_a[0..packet_len_a], local_addr);
@@ -530,7 +530,7 @@ test "poll queues RETIRE_CONNECTION_ID sequence and API can pop it" {
         .sequence_number = 1,
         .retire_prior_to = 1,
         .connection_id = cid1,
-        .stateless_reset_token = [_]u8{3} ** 16,
+        .stateless_reset_token = @splat(3),
     };
     packet_len_b += try frame1.encode(packet_buf_b[packet_len_b..]);
     _ = try sender.sendTo(packet_buf_b[0..packet_len_b], local_addr);
@@ -572,7 +572,7 @@ test "popRetireConnectionIdFrame encodes pending retire request" {
         .sequence_number = 0,
         .retire_prior_to = 0,
         .connection_id = cid0,
-        .stateless_reset_token = [_]u8{5} ** 16,
+        .stateless_reset_token = @splat(5),
     };
     packet_len_a += try frame0.encode(packet_buf_a[packet_len_a..]);
     _ = try sender.sendTo(packet_buf_a[0..packet_len_a], local_addr);
@@ -592,7 +592,7 @@ test "popRetireConnectionIdFrame encodes pending retire request" {
         .sequence_number = 1,
         .retire_prior_to = 1,
         .connection_id = cid1,
-        .stateless_reset_token = [_]u8{6} ** 16,
+        .stateless_reset_token = @splat(6),
     };
     packet_len_b += try frame1.encode(packet_buf_b[packet_len_b..]);
 
@@ -620,7 +620,7 @@ test "queueNewConnectionId and encodeLatestNewConnectionIdFrame" {
     conn.internal_conn.?.markEstablished();
     conn.state = .established;
 
-    const seq = try conn.queueNewConnectionId(&[_]u8{ 9, 9, 9, 9 }, [_]u8{8} ** 16);
+    const seq = try conn.queueNewConnectionId(&[_]u8{ 9, 9, 9, 9 }, @splat(8));
     try std.testing.expectEqual(@as(u64, 1), seq);
     try conn.advanceLocalRetirePriorTo(1);
 
@@ -632,7 +632,8 @@ test "queueNewConnectionId and encodeLatestNewConnectionIdFrame" {
     try std.testing.expectEqual(@as(u64, 1), decoded.frame.sequence_number);
     try std.testing.expectEqual(@as(u64, 1), decoded.frame.retire_prior_to);
     try std.testing.expectEqualSlices(u8, &[_]u8{ 9, 9, 9, 9 }, decoded.frame.connection_id.slice());
-    try std.testing.expectEqualSlices(u8, &([_]u8{8} ** 16), &decoded.frame.stateless_reset_token);
+    const expected_token: [16]u8 = @splat(8);
+    try std.testing.expectEqualSlices(u8, &expected_token, &decoded.frame.stateless_reset_token);
 }
 
 test "popNewConnectionIdFrame drains pending NEW_CONNECTION_ID adverts in order" {
@@ -646,8 +647,8 @@ test "popNewConnectionIdFrame drains pending NEW_CONNECTION_ID adverts in order"
     conn.internal_conn.?.markEstablished();
     conn.state = .established;
 
-    const seq1 = try conn.queueNewConnectionId(&[_]u8{ 7, 7, 7, 1 }, [_]u8{1} ** 16);
-    const seq2 = try conn.queueNewConnectionId(&[_]u8{ 7, 7, 7, 2 }, [_]u8{2} ** 16);
+    const seq1 = try conn.queueNewConnectionId(&[_]u8{ 7, 7, 7, 1 }, @splat(1));
+    const seq2 = try conn.queueNewConnectionId(&[_]u8{ 7, 7, 7, 2 }, @splat(2));
     try std.testing.expectEqual(@as(u64, 1), seq1);
     try std.testing.expectEqual(@as(u64, 2), seq2);
 
@@ -680,10 +681,10 @@ test "popCidControlFrames coalesces RETIRE and NEW_CONNECTION_ID" {
 
     const peer_cid0 = try core_types.ConnectionId.init(&[_]u8{ 1, 1, 1, 1 });
     const peer_cid1 = try core_types.ConnectionId.init(&[_]u8{ 2, 2, 2, 2 });
-    try std.testing.expect(try conn.internal_conn.?.onNewConnectionId(0, 0, peer_cid0, [_]u8{3} ** 16));
-    try std.testing.expect(try conn.internal_conn.?.onNewConnectionId(1, 1, peer_cid1, [_]u8{4} ** 16));
+    try std.testing.expect(try conn.internal_conn.?.onNewConnectionId(0, 0, peer_cid0, @splat(3)));
+    try std.testing.expect(try conn.internal_conn.?.onNewConnectionId(1, 1, peer_cid1, @splat(4)));
 
-    _ = try conn.queueNewConnectionId(&[_]u8{ 9, 9, 9, 9 }, [_]u8{8} ** 16);
+    _ = try conn.queueNewConnectionId(&[_]u8{ 9, 9, 9, 9 }, @splat(8));
 
     var out: [256]u8 = undefined;
     const total_len = try conn.popCidControlFrames(&out);
@@ -713,11 +714,11 @@ test "popAllCidControlFrames drains pending CID payloads into array" {
 
     const peer_cid0 = try core_types.ConnectionId.init(&[_]u8{ 1, 1, 1, 1 });
     const peer_cid1 = try core_types.ConnectionId.init(&[_]u8{ 2, 2, 2, 2 });
-    try std.testing.expect(try conn.internal_conn.?.onNewConnectionId(0, 0, peer_cid0, [_]u8{3} ** 16));
-    try std.testing.expect(try conn.internal_conn.?.onNewConnectionId(1, 1, peer_cid1, [_]u8{4} ** 16));
+    try std.testing.expect(try conn.internal_conn.?.onNewConnectionId(0, 0, peer_cid0, @splat(3)));
+    try std.testing.expect(try conn.internal_conn.?.onNewConnectionId(1, 1, peer_cid1, @splat(4)));
 
-    _ = try conn.queueNewConnectionId(&[_]u8{ 9, 9, 9, 1 }, [_]u8{7} ** 16);
-    _ = try conn.queueNewConnectionId(&[_]u8{ 9, 9, 9, 2 }, [_]u8{8} ** 16);
+    _ = try conn.queueNewConnectionId(&[_]u8{ 9, 9, 9, 1 }, @splat(7));
+    _ = try conn.queueNewConnectionId(&[_]u8{ 9, 9, 9, 2 }, @splat(8));
 
     var buf1: [256]u8 = undefined;
     var buf2: [256]u8 = undefined;
