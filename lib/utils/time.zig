@@ -6,7 +6,7 @@ pub const Instant = struct {
 
     /// Get current time
     pub fn now() Instant {
-        const nanos = std.time.nanoTimestamp();
+        const nanos = @as(i128, std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toNanoseconds());
         return Instant{ .micros = @intCast(@divFloor(nanos, 1000)) };
     }
 

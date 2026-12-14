@@ -14,7 +14,7 @@ const libfast = @import("libfast");
 /// Note: requires certificate and private key for production use.
 /// This example uses placeholder values.
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

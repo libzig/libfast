@@ -13,6 +13,7 @@ const tls_context_mod = @import("libsafe").tls_context;
 const tls_handshake_mod = @import("libsafe").tls_handshake;
 const varint = @import("../utils/varint.zig");
 const time_mod = @import("../utils/time.zig");
+const compat = @import("../compat.zig");
 
 const DEFAULT_SHORT_HEADER_DCID_LEN: u8 = 8;
 const CLOSE_REASON_MAX_LEN: usize = 256;
@@ -64,7 +65,7 @@ pub const QuicConnection = struct {
     events: std.ArrayList(types_mod.ConnectionEvent),
 
     // Remote address (for client)
-    remote_addr: ?std.net.Address,
+    remote_addr: ?compat.Address,
 
     // Basic packet visibility counters
     packets_received: u64,
@@ -120,14 +121,14 @@ pub const QuicConnection = struct {
             .socket = null,
             .crypto_ctx = null,
             .tls_ctx = null,
-            .events = .{},
+            .events = .empty,
             .remote_addr = null,
             .packets_received = 0,
             .packets_invalid = 0,
             .created_at = time_mod.Instant.now(),
             .negotiated_alpn = null,
             .tls_server_hello_applied = false,
-            .close_reason_buf = [_]u8{0} ** CLOSE_REASON_MAX_LEN,
+            .close_reason_buf = @splat(0),
             .close_reason_len = 0,
             .close_error_code = 0,
             .drain_pending = false,
@@ -973,7 +974,7 @@ pub const QuicConnection = struct {
         }
 
         // Parse address
-        const addr = std.net.Address.parseIp(remote_address, remote_port) catch {
+        const addr = compat.Address.parseIp(remote_address, remote_port) catch {
             return types_mod.QuicError.InvalidAddress;
         };
         self.remote_addr = addr;
@@ -1009,13 +1010,13 @@ pub const QuicConnection = struct {
 
         // Generate connection IDs
         var local_cid_bytes: [8]u8 = undefined;
-        std.crypto.random.bytes(&local_cid_bytes);
+        compat.randomBytes(&local_cid_bytes);
         const local_cid = core_types.ConnectionId.init(&local_cid_bytes) catch {
             return types_mod.QuicError.InvalidConfig;
         };
 
         var remote_cid_bytes: [8]u8 = undefined;
-        std.crypto.random.bytes(&remote_cid_bytes);
+        compat.randomBytes(&remote_cid_bytes);
         const remote_cid = core_types.ConnectionId.init(&remote_cid_bytes) catch {
             return types_mod.QuicError.InvalidConfig;
         };
@@ -1079,7 +1080,7 @@ pub const QuicConnection = struct {
         }
 
         // Parse bind address
-        const addr = std.net.Address.parseIp(bind_address, bind_port) catch {
+        const addr = compat.Address.parseIp(bind_address, bind_port) catch {
             return types_mod.QuicError.InvalidAddress;
         };
 
@@ -1976,7 +1977,7 @@ fn buildTlsServerHelloForTests(
         },
     };
 
-    const random: [32]u8 = [_]u8{61} ** 32;
+    const random: [32]u8 = @splat(61);
     const server_hello = tls_handshake_mod.ServerHello{
         .random = random,
         .cipher_suite = tls_handshake_mod.TLS_AES_128_GCM_SHA256,
@@ -2158,7 +2159,7 @@ test "connected event carries negotiated ALPN metadata" {
             .extension_data = encoded_server_params,
         },
     };
-    const random: [32]u8 = [_]u8{7} ** 32;
+    const random: [32]u8 = @splat(7);
     const server_hello = tls_handshake_mod.ServerHello{
         .random = random,
         .cipher_suite = tls_handshake_mod.TLS_AES_128_GCM_SHA256,
@@ -2263,7 +2264,7 @@ test "processTlsServerHello applies peer transport params from tls extension" {
             .extension_data = encoded_server_params,
         },
     };
-    const random: [32]u8 = [_]u8{31} ** 32;
+    const random: [32]u8 = @splat(31);
     const server_hello = tls_handshake_mod.ServerHello{
         .random = random,
         .cipher_suite = tls_handshake_mod.TLS_AES_128_GCM_SHA256,
@@ -2296,7 +2297,7 @@ test "processTlsServerHello rejects missing peer transport params extension" {
             .extension_data = &alpn_payload,
         },
     };
-    const random: [32]u8 = [_]u8{32} ** 32;
+    const random: [32]u8 = @splat(32);
     const server_hello = tls_handshake_mod.ServerHello{
         .random = random,
         .cipher_suite = tls_handshake_mod.TLS_AES_128_GCM_SHA256,
@@ -2459,7 +2460,7 @@ test "processTlsServerHello maps unsupported cipher to connection refused" {
         },
     };
 
-    const random: [32]u8 = [_]u8{91} ** 32;
+    const random: [32]u8 = @splat(91);
     const server_hello = tls_handshake_mod.ServerHello{
         .random = random,
         .cipher_suite = 0x9999,
@@ -2509,7 +2510,7 @@ test "processTlsServerHello rejects malformed ALPN extension payload" {
             .extension_data = encoded_server_params,
         },
     };
-    const random: [32]u8 = [_]u8{33} ** 32;
+    const random: [32]u8 = @splat(33);
     const server_hello = tls_handshake_mod.ServerHello{
         .random = random,
         .cipher_suite = tls_handshake_mod.TLS_AES_128_GCM_SHA256,
@@ -2551,7 +2552,7 @@ test "processTlsServerHello rejects zero-length selected ALPN protocol" {
             .extension_data = tp,
         },
     };
-    const random: [32]u8 = [_]u8{36} ** 32;
+    const random: [32]u8 = @splat(36);
     const server_hello = tls_handshake_mod.ServerHello{
         .random = random,
         .cipher_suite = tls_handshake_mod.TLS_AES_128_GCM_SHA256,
@@ -2593,7 +2594,7 @@ test "processTlsServerHello rejects invalid transport params extension payload" 
             .extension_data = &invalid_tp,
         },
     };
-    const random: [32]u8 = [_]u8{34} ** 32;
+    const random: [32]u8 = @splat(34);
     const server_hello = tls_handshake_mod.ServerHello{
         .random = random,
         .cipher_suite = tls_handshake_mod.TLS_AES_128_GCM_SHA256,
@@ -2677,7 +2678,7 @@ test "processTlsServerHello surfaces ALPN mismatch reason" {
             .extension_data = encoded_server_params,
         },
     };
-    const random: [32]u8 = [_]u8{35} ** 32;
+    const random: [32]u8 = @splat(35);
     const server_hello = tls_handshake_mod.ServerHello{
         .random = random,
         .cipher_suite = tls_handshake_mod.TLS_AES_128_GCM_SHA256,
@@ -2734,7 +2735,7 @@ test "processTlsServerHello rejects duplicate ALPN extensions" {
         },
     };
 
-    const random: [32]u8 = [_]u8{41} ** 32;
+    const random: [32]u8 = @splat(41);
     const server_hello = tls_handshake_mod.ServerHello{
         .random = random,
         .cipher_suite = tls_handshake_mod.TLS_AES_128_GCM_SHA256,
@@ -2782,7 +2783,7 @@ test "processTlsServerHello rejects duplicate transport parameter extensions" {
         },
     };
 
-    const random: [32]u8 = [_]u8{42} ** 32;
+    const random: [32]u8 = @splat(42);
     const server_hello = tls_handshake_mod.ServerHello{
         .random = random,
         .cipher_suite = tls_handshake_mod.TLS_AES_128_GCM_SHA256,
@@ -2855,7 +2856,7 @@ test "isHandshakeNegotiated requires integrated TLS server hello processing" {
     try std.testing.expect(!conn.isHandshakeNegotiated());
 
     const tls_ctx = conn.tls_ctx.?;
-    const random: [32]u8 = [_]u8{11} ** 32;
+    const random: [32]u8 = @splat(11);
     var alpn_payload: [5]u8 = .{ 0x00, 0x03, 0x02, 'h', '3' };
     const ext = [_]tls_handshake_mod.Extension{
         .{
@@ -3033,7 +3034,7 @@ test "negotiation result is normalized across modes" {
         .{ .extension_type = @intFromEnum(tls_handshake_mod.ExtensionType.application_layer_protocol_negotiation), .extension_data = &alpn_payload },
         .{ .extension_type = @intFromEnum(tls_handshake_mod.ExtensionType.quic_transport_parameters), .extension_data = encoded_server_params },
     };
-    const random: [32]u8 = [_]u8{51} ** 32;
+    const random: [32]u8 = @splat(51);
     const tls_server_hello = tls_handshake_mod.ServerHello{
         .random = random,
         .cipher_suite = tls_handshake_mod.TLS_AES_128_GCM_SHA256,
@@ -5122,7 +5123,7 @@ test "applyPeerTransportParams rejects duplicate transport parameter IDs" {
     conn.state = .established;
 
     // Duplicate max_idle_timeout parameter encoding.
-    var payload = std.ArrayList(u8){};
+    var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(allocator);
 
     var id_buf: [8]u8 = undefined;

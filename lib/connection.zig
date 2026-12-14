@@ -162,7 +162,7 @@ pub const Connection = struct {
 
     /// Get all streams that have data to send or need to send FIN
     pub fn streamsWithDataToSend(self: *Self) ![]u64 {
-        var stream_ids = std.ArrayList(u64){};
+        var stream_ids: std.ArrayList(u64) = .empty;
         errdefer stream_ids.deinit(self.allocator);
 
         var it = self.streams.iterator();

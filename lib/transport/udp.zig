@@ -1,11 +1,10 @@
 const std = @import("std");
-const net = std.net;
-const os = std.os;
+const compat = @import("../compat.zig");
 
 /// UDP socket for QUIC transport
 pub const UdpSocket = struct {
     fd: std.posix.socket_t,
-    local_addr: net.Address,
+    local_addr: compat.Address,
     allocator: std.mem.Allocator,
 
     /// Error types for UDP operations
@@ -16,18 +15,26 @@ pub const UdpSocket = struct {
         ReceiveFailed,
         AddressResolveFailed,
         InvalidIPAddressFormat,
-    } || std.posix.SocketError || std.posix.BindError || std.posix.SendToError || std.posix.RecvFromError;
+        InvalidAddress,
+        InvalidPort,
+        Overflow,
+        InvalidEnd,
+        InvalidCharacter,
+        Incomplete,
+        NonCanonical,
+        JunkAfterEnd,
+    } || compat.SocketError || compat.BindError || compat.SendToError || compat.RecvFromError;
 
     /// Create and bind a UDP socket
-    pub fn bind(allocator: std.mem.Allocator, addr: net.Address) Error!UdpSocket {
-        const fd = try std.posix.socket(
+    pub fn bind(allocator: std.mem.Allocator, addr: compat.Address) Error!UdpSocket {
+        const fd = try compat.socket(
             addr.any.family,
             std.posix.SOCK.DGRAM | std.posix.SOCK.NONBLOCK,
             std.posix.IPPROTO.UDP,
         );
-        errdefer std.posix.close(fd);
+        errdefer compat.close(fd);
 
-        try std.posix.bind(fd, &addr.any, addr.getOsSockLen());
+        try compat.bind(fd, &addr.any, addr.getOsSockLen());
 
         return UdpSocket{
             .fd = fd,
@@ -38,18 +45,18 @@ pub const UdpSocket = struct {
 
     /// Create UDP socket bound to any available port
     pub fn bindAny(allocator: std.mem.Allocator, port: u16) Error!UdpSocket {
-        const addr = try net.Address.parseIp("0.0.0.0", port);
+        const addr = compat.Address.parseIp("0.0.0.0", port) catch return error.InvalidIPAddressFormat;
         return try bind(allocator, addr);
     }
 
     /// Close the socket
     pub fn close(self: *UdpSocket) void {
-        std.posix.close(self.fd);
+        compat.close(self.fd);
     }
 
     /// Send datagram to specified address
-    pub fn sendTo(self: *UdpSocket, data: []const u8, dest: net.Address) Error!usize {
-        return std.posix.sendto(
+    pub fn sendTo(self: *UdpSocket, data: []const u8, dest: compat.Address) Error!usize {
+        return compat.sendto(
             self.fd,
             data,
             0,
@@ -63,15 +70,15 @@ pub const UdpSocket = struct {
 
     /// Receive datagram (non-blocking)
     /// Returns number of bytes received and sender address
-    pub fn recvFrom(self: *UdpSocket, buffer: []u8) Error!struct { bytes: usize, addr: net.Address } {
-        var src_addr: std.posix.sockaddr = undefined;
-        var src_addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr);
+    pub fn recvFrom(self: *UdpSocket, buffer: []u8) Error!struct { bytes: usize, addr: compat.Address } {
+        var src_addr: std.posix.sockaddr.storage = std.mem.zeroes(std.posix.sockaddr.storage);
+        var src_addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
 
-        const bytes_read = std.posix.recvfrom(
+        const bytes_read = compat.recvfrom(
             self.fd,
             buffer,
             0,
-            &src_addr,
+            @ptrCast(&src_addr),
             &src_addr_len,
         ) catch |err| switch (err) {
             error.WouldBlock => return error.WouldBlock,
@@ -81,7 +88,7 @@ pub const UdpSocket = struct {
             },
         };
 
-        const addr = net.Address.initPosix(@alignCast(&src_addr));
+        const addr = compat.Address.initPosix(@ptrCast(&src_addr));
 
         return .{
             .bytes = bytes_read,
@@ -90,23 +97,24 @@ pub const UdpSocket = struct {
     }
 
     /// Get local address
-    pub fn getLocalAddress(self: *UdpSocket) Error!net.Address {
-        var addr: std.posix.sockaddr = undefined;
-        var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr);
+    pub fn getLocalAddress(self: *UdpSocket) Error!compat.Address {
+        var addr: std.posix.sockaddr.storage = std.mem.zeroes(std.posix.sockaddr.storage);
+        var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
 
-        try std.posix.getsockname(self.fd, &addr, &addr_len);
+        try compat.getsockname(self.fd, @ptrCast(&addr), &addr_len);
 
-        return net.Address.initPosix(@alignCast(&addr));
+        return compat.Address.initPosix(@ptrCast(&addr));
     }
 
     /// Set socket to blocking or non-blocking mode
     pub fn setNonBlocking(self: *UdpSocket, non_blocking: bool) Error!void {
-        const flags = try std.posix.fcntl(self.fd, std.posix.F.GETFL, 0);
+        const flags = try compat.fcntl(self.fd, std.posix.F.GETFL, 0);
+        const nonblock_bit: usize = @as(u32, @bitCast(std.posix.O{ .NONBLOCK = true }));
         const new_flags = if (non_blocking)
-            flags | @as(u32, std.posix.O.NONBLOCK)
+            flags | nonblock_bit
         else
-            flags & ~@as(u32, std.posix.O.NONBLOCK);
-        _ = try std.posix.fcntl(self.fd, std.posix.F.SETFL, new_flags);
+            flags & ~nonblock_bit;
+        _ = try compat.fcntl(self.fd, std.posix.F.SETFL, new_flags);
     }
 };
 
@@ -125,7 +133,6 @@ test "UDP socket bind and close" {
 test "UDP socket send and receive" {
     const allocator = std.testing.allocator;
 
-    // Create two sockets
     var socket1 = try UdpSocket.bindAny(allocator, 0);
     defer socket1.close();
     const addr1 = try socket1.getLocalAddress();
@@ -134,25 +141,21 @@ test "UDP socket send and receive" {
     defer socket2.close();
     const addr2 = try socket2.getLocalAddress();
 
-    // Send from socket1 to socket2
     const test_data = "Hello, QUIC!";
     const sent = try socket1.sendTo(test_data, addr2);
     try std.testing.expectEqual(test_data.len, sent);
 
-    // Receive on socket2
     var recv_buf: [1024]u8 = undefined;
 
-    // Try receiving with a small delay (busy wait for test)
     var retries: u32 = 100;
     const result = while (retries > 0) : (retries -= 1) {
         if (socket2.recvFrom(&recv_buf)) |r| {
             break r;
         } else |err| {
             if (err == error.WouldBlock) {
-                // Wait a bit and retry
                 var i: u32 = 0;
                 while (i < 10000) : (i += 1) {
-                    @import("std").mem.doNotOptimizeAway(i);
+                    std.mem.doNotOptimizeAway(i);
                 }
                 continue;
             }

@@ -1,6 +1,55 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const posix = std.posix;
+const linux = std.os.linux;
+
+const sock_compat = struct {
+    fn socket(domain: u32, sock_type: u32, protocol: u32) !posix.socket_t {
+        const rc = linux.socket(domain, sock_type, protocol);
+        if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
+        return @intCast(rc);
+    }
+
+    fn close(fd: posix.fd_t) void {
+        _ = linux.close(fd);
+    }
+
+    fn setsockopt(fd: posix.socket_t, level: i32, optname: u32, opt: []const u8) !void {
+        const rc = linux.setsockopt(fd, level, optname, opt.ptr, @intCast(opt.len));
+        if (linux.errno(rc) != .SUCCESS) return error.Unexpected;
+    }
+
+    fn sendto(fd: posix.socket_t, buf: []const u8, flags: u32, dest_addr: ?*const posix.sockaddr, addrlen: posix.socklen_t) !usize {
+        while (true) {
+            const rc = linux.sendto(fd, buf.ptr, buf.len, flags, dest_addr, addrlen);
+            switch (linux.errno(rc)) {
+                .SUCCESS => return rc,
+                .INTR => continue,
+                .AGAIN => return error.WouldBlock,
+                .CONNREFUSED => return error.ConnectionRefused,
+                .CONNRESET => return error.ConnectionResetByPeer,
+                .NETUNREACH, .HOSTUNREACH => return error.NetworkUnreachable,
+                .PIPE => return error.BrokenPipe,
+                else => return error.Unexpected,
+            }
+        }
+    }
+
+    fn recvfrom(fd: posix.socket_t, buf: []u8, flags: u32, src_addr: ?*posix.sockaddr, addrlen: ?*posix.socklen_t) !usize {
+        while (true) {
+            const rc = linux.recvfrom(fd, buf.ptr, buf.len, flags, src_addr, addrlen);
+            switch (linux.errno(rc)) {
+                .SUCCESS => return rc,
+                .INTR => continue,
+                .AGAIN => return error.WouldBlock,
+                .CONNREFUSED => return error.ConnectionRefused,
+                .CONNRESET => return error.ConnectionResetByPeer,
+                .NETUNREACH, .HOSTUNREACH => return error.NetworkUnreachable,
+                else => return error.Unexpected,
+            }
+        }
+    }
+};
 
 const packet = @import("packet.zig");
 const frame = @import("frame.zig");
@@ -142,7 +191,7 @@ pub const QuicTransport = struct {
             .usec = @intCast((timeout_ms % 1000) * 1000),
         };
 
-        try posix.setsockopt(
+        try sock_compat.setsockopt(
             self.socket,
             posix.SOL.SOCKET,
             posix.SO.RCVTIMEO,
@@ -155,7 +204,7 @@ pub const QuicTransport = struct {
         var packets_processed: u32 = 0;
 
         // First recv: block up to timeout_ms
-        const first_len = posix.recvfrom(
+        const first_len = sock_compat.recvfrom(
             self.socket,
             &packet_buffer,
             0,
@@ -177,7 +226,7 @@ pub const QuicTransport = struct {
 
         while (packets_processed < 64) {
             src_addr_len = @sizeOf(posix.sockaddr.storage);
-            const recv_len = posix.recvfrom(
+            const recv_len = sock_compat.recvfrom(
                 self.socket,
                 &packet_buffer,
                 posix.MSG.DONTWAIT,
@@ -512,7 +561,7 @@ pub const QuicTransport = struct {
         // Send UDP packet
         if (self.peer_address) |addr| {
             // std.log.debug("Sending {} bytes to peer", .{total_len});
-            const sent = try posix.sendto(
+            const sent = try sock_compat.sendto(
                 self.socket,
                 packet_buffer[0..total_len],
                 0,
@@ -570,11 +619,11 @@ test "QuicTransport - basic initialization" {
     const allocator = testing.allocator;
 
     // Create a dummy socket (won't actually be used in test)
-    const sock = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
-    defer posix.close(sock);
+    const sock = try sock_compat.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
+    defer sock_compat.close(sock);
 
-    const client_secret = [_]u8{0xAA} ** 32;
-    const server_secret = [_]u8{0xBB} ** 32;
+    const client_secret: [32]u8 = @splat(0xAA);
+    const server_secret: [32]u8 = @splat(0xBB);
 
     var transport = try QuicTransport.init(
         allocator,
@@ -595,11 +644,11 @@ test "QuicTransport - process ACK and STREAM in one payload" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
-    const sock = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
-    defer posix.close(sock);
+    const sock = try sock_compat.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
+    defer sock_compat.close(sock);
 
-    const client_secret = [_]u8{0xAA} ** 32;
-    const server_secret = [_]u8{0xBB} ** 32;
+    const client_secret: [32]u8 = @splat(0xAA);
+    const server_secret: [32]u8 = @splat(0xBB);
 
     var transport = try QuicTransport.init(
         allocator,
@@ -624,7 +673,7 @@ test "QuicTransport - process ACK and STREAM in one payload" {
     }).encode(allocator);
     defer allocator.free(stream_encoded);
 
-    var payload = std.ArrayList(u8){};
+    var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(allocator);
     try payload.appendSlice(allocator, ack_buf[0..ack_len]);
     try payload.appendSlice(allocator, stream_encoded);

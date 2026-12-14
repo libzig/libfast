@@ -30,7 +30,7 @@ pub const FrameType = enum(u8) {
             return .stream;
         }
 
-        return std.meta.intToEnum(FrameType, type_byte) catch error.UnknownFrameType;
+        return std.enums.fromInt(FrameType, type_byte) orelse error.UnknownFrameType;
     }
 };
 

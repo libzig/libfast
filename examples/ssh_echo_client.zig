@@ -11,7 +11,7 @@ const libfast = @import("libfast");
 /// Usage: zig build run-ssh-client
 /// (requires ssh_echo_server running)
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
