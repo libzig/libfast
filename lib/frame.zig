@@ -14,6 +14,7 @@ pub const FrameType = enum(u8) {
     max_stream_data = 0x05,
     ack = 0x02,
     connection_close = 0x1c,
+    datagram = 0x30, // 0x30 (no length) or 0x31 (with length)
 
     pub fn encode(self: FrameType, buffer: []u8) !usize {
         if (buffer.len < 1) return error.BufferTooSmall;
@@ -29,8 +30,52 @@ pub const FrameType = enum(u8) {
         if (type_byte >= 0x08 and type_byte <= 0x0F) {
             return .stream;
         }
+        if (type_byte == 0x30 or type_byte == 0x31) {
+            return .datagram;
+        }
 
         return std.enums.fromInt(FrameType, type_byte) orelse error.UnknownFrameType;
+    }
+};
+
+/// RFC 9221 DATAGRAM Frame (0x30 / 0x31)
+pub const DatagramFrame = struct {
+    data: []const u8,
+
+    pub fn encode(self: DatagramFrame, allocator: std.mem.Allocator) ![]u8 {
+        const size = 1 + varIntSize(self.data.len) + self.data.len;
+        const buffer = try allocator.alloc(u8, size);
+        errdefer allocator.free(buffer);
+
+        var offset: usize = 0;
+        buffer[offset] = 0x31; // DATAGRAM with length field
+        offset += 1;
+        offset += encodeVarInt(self.data.len, buffer[offset..]);
+        @memcpy(buffer[offset .. offset + self.data.len], self.data);
+        return buffer;
+    }
+
+    pub fn decode(allocator: std.mem.Allocator, buffer: []const u8) !struct { frame: DatagramFrame, consumed: usize } {
+        if (buffer.len < 1) return error.BufferTooSmall;
+        const type_byte = buffer[0];
+        if (type_byte != 0x30 and type_byte != 0x31) return error.UnknownFrameType;
+
+        var offset: usize = 1;
+        var data_len: usize = 0;
+        if (type_byte == 0x31) {
+            const len_res = try decodeVarInt(buffer[offset..]);
+            data_len = @intCast(len_res.value);
+            offset += len_res.bytes;
+        } else {
+            data_len = buffer.len - offset;
+        }
+        if (offset + data_len > buffer.len) return error.BufferTooSmall;
+
+        const data = try allocator.dupe(u8, buffer[offset .. offset + data_len]);
+        return .{
+            .frame = .{ .data = data },
+            .consumed = offset + data_len,
+        };
     }
 };
 

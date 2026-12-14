@@ -57,6 +57,18 @@ const Stream = @import("stream.zig").Stream;
 const Connection = @import("connection.zig").Connection;
 const PacketProtection = @import("crypto.zig").PacketProtection;
 
+const SentStreamFrame = struct {
+    pn: u32,
+    sent_ms: i64,
+    encoded: []u8,
+};
+
+fn monotonicMs() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}
+
 /// QUIC Transport with UDP Integration
 ///
 /// This is the missing piece! Connects UDP I/O with QUIC state machine.
@@ -70,6 +82,11 @@ pub const QuicTransport = struct {
     // For server: track client address
     // For client: track server address
     peer_address: ?posix.sockaddr.storage = null,
+    remote_closed: bool = false,
+    incoming_datagrams: std.ArrayList([]u8) = .empty,
+    new_remote_streams: std.ArrayList(u64) = .empty,
+    unacked_frames: std.ArrayList(SentStreamFrame) = .empty,
+    last_ack_sent: u32 = 0,
 
     const Self = @This();
 
@@ -112,6 +129,15 @@ pub const QuicTransport = struct {
     }
 
     pub fn deinit(self: *Self) void {
+        for (self.unacked_frames.items) |f| {
+            self.allocator.free(f.encoded);
+        }
+        self.unacked_frames.deinit(self.allocator);
+        for (self.incoming_datagrams.items) |dgram| {
+            self.allocator.free(dgram);
+        }
+        self.incoming_datagrams.deinit(self.allocator);
+        self.new_remote_streams.deinit(self.allocator);
         self.connection.deinit();
         self.allocator.destroy(self.connection);
         // Note: socket is NOT closed here - caller owns it
@@ -173,6 +199,52 @@ pub const QuicTransport = struct {
     pub fn receiveFromStream(self: *Self, stream_id: u64, buffer: []u8) !usize {
         const stream = self.connection.getStream(stream_id) orelse return error.StreamNotFound;
         return try stream.read(buffer);
+    }
+
+    /// Send an unreliable QUIC DATAGRAM frame (RFC 9221)
+    pub fn sendDatagram(self: *Self, data: []const u8) !void {
+        if (data.len > 1400) return error.DatagramTooLarge;
+        const dgram_frame = frame.DatagramFrame{ .data = data };
+        const encoded = try dgram_frame.encode(self.allocator);
+        defer self.allocator.free(encoded);
+        try self.sendPacket(encoded);
+    }
+
+    /// Pop the next received QUIC DATAGRAM payload (caller owns slice)
+    pub fn recvDatagram(self: *Self) ?[]u8 {
+        if (self.incoming_datagrams.items.len == 0) return null;
+        return self.incoming_datagrams.orderedRemove(0);
+    }
+
+    /// Pop the next peer-initiated stream ID (excluding stream 0)
+    pub fn acceptRemoteStream(self: *Self) ?u64 {
+        if (self.new_remote_streams.items.len == 0) return null;
+        return self.new_remote_streams.orderedRemove(0);
+    }
+
+    /// Feed a raw UDP packet into this transport (for shared-socket demuxing)
+    pub fn feedPacket(self: *Self, data: []const u8, src_addr: ?posix.sockaddr.storage) !void {
+        const had_addr = self.peer_address != null;
+        if (!had_addr and src_addr != null) {
+            self.peer_address = src_addr;
+        }
+        try self.processPacketStrict(data);
+        // Authenticated packet from a new source migrates peer_address automatically
+        if (src_addr) |addr| {
+            self.peer_address = addr;
+        }
+        self.sendWindowUpdates() catch {};
+    }
+
+    /// Send CONNECTION_CLOSE frame to peer
+    pub fn sendClose(self: *Self) !void {
+        const close_payload = [_]u8{@intFromEnum(frame.FrameType.connection_close)};
+        try self.sendPacket(&close_payload);
+    }
+
+    /// Check if peer closed the connection
+    pub fn isRemoteClosed(self: *const Self) bool {
+        return self.remote_closed;
     }
 
     /// Close a stream (send FIN)
@@ -244,51 +316,37 @@ pub const QuicTransport = struct {
         self.sendWindowUpdates() catch {};
     }
 
-    /// Process received QUIC packet
+    /// Process received QUIC packet (silent on malformed packets for poll)
     fn processPacket(self: *Self, data: []const u8) !void {
-        // std.log.debug("Processing packet: {} bytes, first byte: 0x{x}", .{ data.len, if (data.len > 0) data[0] else 0 });
+        self.processPacketStrict(data) catch return;
+    }
 
-        // Validate minimum packet size
-        const conn_id_len = self.connection.remote_conn_id.len;
-        const min_packet_size = 1 + conn_id_len + 1 + 16; // flags + conn_id + pn + min_payload+tag
-        if (data.len < min_packet_size) {
-            std.log.warn("Ignoring packet that's too small: {} bytes (need at least {})", .{ data.len, min_packet_size });
-            return; // Silently ignore malformed packets
-        }
+    /// Process received QUIC packet and return error if header/auth fails
+    fn processPacketStrict(self: *Self, data: []const u8) !void {
+        const conn_id_len = self.connection.local_conn_id.len;
+        const min_packet_size = 1 + conn_id_len + 1 + 16;
+        if (data.len < min_packet_size) return error.PacketTooSmall;
 
-        // Parse packet header
-        const header_result = packet.ShortHeader.decode(data, conn_id_len) catch |err| {
-            std.log.warn("Ignoring malformed packet: {}, size: {}, first bytes: {any}", .{ err, data.len, data[0..@min(16, data.len)] });
-            return; // Silently ignore - don't crash on bad packets
-        };
+        const header_result = try packet.ShortHeader.decode(data, conn_id_len);
         const header = header_result.header;
         const header_len = header_result.consumed;
 
-        // Record packet number
-        self.connection.recordReceivedPacket(header.packet_number);
-
-        // Extract ciphertext (everything after header)
-        const ciphertext = data[header_len..];
-
-        // Validate ciphertext size (must have at least 16-byte auth tag)
-        if (ciphertext.len < 16) {
-            std.log.warn("Ignoring packet with invalid ciphertext size: {}", .{ciphertext.len});
-            return;
+        if (!std.mem.eql(u8, header.destination_conn_id, self.connection.local_conn_id)) {
+            return error.ConnectionIdMismatch;
         }
 
-        // Decrypt payload
-        const payload = self.crypto.decryptPacket(
+        const ciphertext = data[header_len..];
+        if (ciphertext.len < 16) return error.PacketTooSmall;
+
+        const payload = try self.crypto.decryptPacket(
             header.packet_number,
-            data[0..header_len], // header as AAD
+            data[0..header_len],
             ciphertext,
             self.allocator,
-        ) catch |err| {
-            std.log.warn("Failed to decrypt packet {}: {}", .{ header.packet_number, err });
-            return; // Ignore packets that fail authentication
-        };
+        );
         defer self.allocator.free(payload);
 
-        // Parse and process frames
+        self.connection.recordReceivedPacket(header.packet_number);
         try self.processFrames(payload);
     }
 
@@ -323,22 +381,40 @@ pub const QuicTransport = struct {
                     };
                     defer self.allocator.free(stream_frame.data);
 
+                    const existed = self.connection.getStream(stream_frame.stream_id) != null;
+
                     // Get or create stream
                     const stream = self.connection.getOrCreateStream(stream_frame.stream_id) catch |err| {
                         std.log.warn("Failed to get/create stream {}: {}", .{ stream_frame.stream_id, err });
                         return;
                     };
 
+                    if (!existed and stream_frame.stream_id != 0) {
+                        self.new_remote_streams.append(self.allocator, stream_frame.stream_id) catch {};
+                    }
+
                     // Deliver data
                     stream.receiveData(stream_frame.offset, stream_frame.data) catch |err| {
                         std.log.warn("Failed to deliver data to stream {}: {}", .{ stream_frame.stream_id, err });
                     };
-                    // Handle FIN
+                    // Handle FIN (respecting final stream offset if FIN arrived out-of-order)
                     if (stream_frame.fin) {
-                        stream.closeRemote();
+                        stream.markRemoteFin(stream_frame.offset + stream_frame.data.len);
                     }
 
                     offset += try streamFrameLength(payload[offset..]);
+                },
+
+                .datagram => {
+                    const decoded = frame.DatagramFrame.decode(self.allocator, payload[offset..]) catch return;
+                    if (self.incoming_datagrams.items.len < 512) {
+                        self.incoming_datagrams.append(self.allocator, @constCast(decoded.frame.data)) catch {
+                            self.allocator.free(decoded.frame.data);
+                        };
+                    } else {
+                        self.allocator.free(decoded.frame.data);
+                    }
+                    offset += decoded.consumed;
                 },
 
                 .max_stream_data => {
@@ -351,12 +427,14 @@ pub const QuicTransport = struct {
 
                 .ack => {
                     const ack_frame = try frame.AckFrame.decode(payload[offset..]);
-                    self.connection.recordAckedPacket(@intCast(ack_frame.largest_acknowledged));
+                    const ack_pn: u32 = @intCast(ack_frame.largest_acknowledged);
+                    self.connection.recordAckedPacket(ack_pn);
+                    self.pruneAckedFrames(ack_pn);
                     offset += try ackFrameLength(payload[offset..]);
                 },
 
                 .connection_close => {
-                    // Connection closed by peer
+                    self.remote_closed = true;
                     return;
                 },
             }
@@ -473,13 +551,19 @@ pub const QuicTransport = struct {
 
                 // Encode frame
                 const frame_data = try stream_frame.encode(self.allocator);
-                defer self.allocator.free(frame_data);
+                errdefer self.allocator.free(frame_data);
 
-                // Send packet
-                try self.sendPacket(frame_data);
+                // Send packet and retain encoded frame for loss retransmission until ACKed.
+                const pn = try self.sendPacketReturnPn(frame_data);
+                try self.unacked_frames.append(self.allocator, .{
+                    .pn = pn,
+                    .sent_ms = monotonicMs(),
+                    .encoded = frame_data,
+                });
 
                 // Mark data as sent
                 try stream.markSent(to_send.data.len);
+                if (fin) stream.markFinSent();
             }
 
             // If stream should send FIN but has no data left, send FIN-only frame
@@ -492,19 +576,55 @@ pub const QuicTransport = struct {
                 };
 
                 const frame_data = try stream_frame.encode(self.allocator);
-                defer self.allocator.free(frame_data);
+                errdefer self.allocator.free(frame_data);
 
-                try self.sendPacket(frame_data);
+                const pn = try self.sendPacketReturnPn(frame_data);
+                try self.unacked_frames.append(self.allocator, .{
+                    .pn = pn,
+                    .sent_ms = monotonicMs(),
+                    .encoded = frame_data,
+                });
+                stream.markFinSent();
             }
         }
 
-        // Send ACK if needed
-        if (self.connection.needsAck()) {
+        // Retransmit any unacked stream frames older than 120ms.
+        try self.retransmitExpired();
+
+        // Send ACK if we received new packets since last ACK.
+        if (self.connection.largest_received_packet > self.last_ack_sent) {
             try self.sendAck();
+            self.last_ack_sent = self.connection.largest_received_packet;
         }
 
         // Send MAX_STREAM_DATA updates (sliding window flow control)
         try self.sendWindowUpdates();
+    }
+
+    fn pruneAckedFrames(self: *Self, ack_pn: u32) void {
+        var i: usize = 0;
+        while (i < self.unacked_frames.items.len) {
+            if (self.unacked_frames.items[i].pn <= ack_pn) {
+                self.allocator.free(self.unacked_frames.items[i].encoded);
+                _ = self.unacked_frames.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn retransmitExpired(self: *Self) !void {
+        if (self.unacked_frames.items.len == 0) return;
+        const now = monotonicMs();
+        var resent: usize = 0;
+        for (self.unacked_frames.items) |*item| {
+            if (now - item.sent_ms >= 120) {
+                item.pn = try self.sendPacketReturnPn(item.encoded);
+                item.sent_ms = now;
+                resent += 1;
+                if (resent >= 16) break;
+            }
+        }
     }
 
     /// Send MAX_STREAM_DATA frames for streams whose receive window is running low
@@ -527,25 +647,17 @@ pub const QuicTransport = struct {
 
     /// Send a QUIC packet with given payload
     fn sendPacket(self: *Self, payload: []const u8) !void {
-        // std.log.debug("Sending packet with payload: {} bytes", .{payload.len});
+        _ = try self.sendPacketReturnPn(payload);
+    }
 
-        // Allocate packet buffer
+    fn sendPacketReturnPn(self: *Self, payload: []const u8) !u32 {
         var packet_buffer: [2048]u8 = undefined;
-
-        // Get packet number
         const pn = self.connection.nextPacketNumber();
-        // std.log.debug("Packet number: {}, remote_conn_id: {s}", .{ pn, self.connection.remote_conn_id });
-
-        // Create header
         const header = packet.ShortHeader{
             .destination_conn_id = self.connection.remote_conn_id,
             .packet_number = pn,
         };
-
-        // Encode header
         const header_len = try header.encode(&packet_buffer);
-
-        // Encrypt payload
         const ciphertext = try self.crypto.encryptPacket(
             pn,
             packet_buffer[0..header_len],
@@ -554,21 +666,23 @@ pub const QuicTransport = struct {
         );
         defer self.allocator.free(ciphertext);
 
-        // Copy ciphertext after header
         @memcpy(packet_buffer[header_len .. header_len + ciphertext.len], ciphertext);
         const total_len = header_len + ciphertext.len;
 
-        // Send UDP packet
         if (self.peer_address) |addr| {
-            // std.log.debug("Sending {} bytes to peer", .{total_len});
-            const sent = try sock_compat.sendto(
+            const addr_len: posix.socklen_t = switch (addr.family) {
+                posix.AF.INET => @sizeOf(posix.sockaddr.in),
+                posix.AF.INET6 => @sizeOf(posix.sockaddr.in6),
+                else => @sizeOf(posix.sockaddr.storage),
+            };
+            _ = try sock_compat.sendto(
                 self.socket,
                 packet_buffer[0..total_len],
                 0,
                 @ptrCast(&addr),
-                @sizeOf(posix.sockaddr.storage),
+                addr_len,
             );
-            _ = sent;
+            return pn;
         } else {
             std.log.err("No peer address set, cannot send packet", .{});
             return error.NoPeerAddress;
@@ -684,4 +798,58 @@ test "QuicTransport - process ACK and STREAM in one payload" {
     const read_len = try transport.receiveFromStream(0, &read_buf);
     try testing.expectEqual(@as(usize, 5), read_len);
     try testing.expectEqualSlices(u8, "hello", read_buf[0..read_len]);
+}
+
+test "QuicTransport - localhost UDP streams and RFC 9221 datagrams" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const srv_sock = try sock_compat.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
+    defer sock_compat.close(srv_sock);
+    const cli_sock = try sock_compat.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
+    defer sock_compat.close(cli_sock);
+
+    var srv_bind = posix.sockaddr.in{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+    if (linux.errno(linux.bind(srv_sock, @ptrCast(&srv_bind), @sizeOf(posix.sockaddr.in))) != .SUCCESS) {
+        return error.BindFailed;
+    }
+    var srv_actual: posix.sockaddr.storage = std.mem.zeroes(posix.sockaddr.storage);
+    var srv_actual_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+    if (linux.errno(linux.getsockname(srv_sock, @ptrCast(&srv_actual), &srv_actual_len)) != .SUCCESS) {
+        return error.GetsocknameFailed;
+    }
+
+    const client_secret: [32]u8 = @splat(0x42);
+    const server_secret: [32]u8 = @splat(0x99);
+    const cid_c = "cid-cli1";
+    const cid_s = "cid-srv1";
+
+    var server = try QuicTransport.init(allocator, srv_sock, cid_s, cid_c, client_secret, server_secret, true, null);
+    defer server.deinit();
+    var client = try QuicTransport.init(allocator, cli_sock, cid_c, cid_s, client_secret, server_secret, false, srv_actual);
+    defer client.deinit();
+
+    const sid = try client.openStream();
+    try client.sendOnStream(sid, "knot-quic-stream");
+    try client.sendDatagram("\x01ip-packet-payload");
+
+    try server.poll(200);
+    const accepted = server.acceptRemoteStream();
+    try testing.expectEqual(@as(?u64, sid), accepted);
+
+    var buf: [64]u8 = undefined;
+    const n = try server.receiveFromStream(sid, &buf);
+    try testing.expectEqualSlices(u8, "knot-quic-stream", buf[0..n]);
+
+    const dgram = server.recvDatagram().?;
+    defer allocator.free(dgram);
+    try testing.expectEqualSlices(u8, "\x01ip-packet-payload", dgram);
+
+    try server.sendClose();
+    try client.poll(200);
+    try testing.expect(client.isRemoteClosed());
 }

@@ -20,6 +20,7 @@ const CLOSE_REASON_MAX_LEN: usize = 256;
 const MAX_VN_VERSIONS: usize = 16;
 const LOCAL_SUPPORTED_VERSIONS = [_]u32{core_types.QUIC_VERSION_1};
 const FALLBACK_DRAIN_TIMEOUT_US: u64 = 3 * time_mod.Duration.SECOND;
+const MAX_DATAGRAM_QUEUE_LEN: usize = 256;
 
 const PacketSpace = enum {
     initial,
@@ -98,6 +99,10 @@ pub const QuicConnection = struct {
     retry_source_conn_id: ?core_types.ConnectionId,
     retry_seen: bool,
 
+    // Unreliable datagram queues (RFC 9221)
+    outgoing_datagrams: std.ArrayList([]u8),
+    incoming_datagrams: std.ArrayList([]u8),
+
     /// Initialize a new QUIC connection
     pub fn init(
         allocator: std.mem.Allocator,
@@ -142,6 +147,8 @@ pub const QuicConnection = struct {
             .retry_token = null,
             .retry_source_conn_id = null,
             .retry_seen = false,
+            .outgoing_datagrams = .empty,
+            .incoming_datagrams = .empty,
         };
     }
 
@@ -546,7 +553,7 @@ pub const QuicConnection = struct {
         }
 
         switch (frame_type) {
-            0x04, 0x05, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17 => {
+            0x04, 0x05, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x30, 0x31 => {
                 return types_mod.QuicError.ProtocolViolation;
             },
             else => {},
@@ -601,6 +608,8 @@ pub const QuicConnection = struct {
                 0x15, // DATA_BLOCKED, STREAM_DATA_BLOCKED
                 0x16,
                 0x17, // STREAMS_BLOCKED
+                0x30,
+                0x31, // DATAGRAM
                 => {},
                 else => types_mod.QuicError.ProtocolViolation,
             };
@@ -666,6 +675,8 @@ pub const QuicConnection = struct {
             0x1c,
             0x1d, // CONNECTION_CLOSE
             0x1e, // HANDSHAKE_DONE
+            0x30,
+            0x31, // DATAGRAM
             => true,
             else => false,
         };
@@ -933,6 +944,13 @@ pub const QuicConnection = struct {
                     return types_mod.QuicError.ProtocolViolation;
                 }
 
+                return decoded.consumed;
+            },
+            0x30, 0x31 => {
+                const decoded = frame_mod.DatagramFrame.decode(payload) catch {
+                    return types_mod.QuicError.InvalidPacket;
+                };
+                try self.onIncomingDatagram(decoded.frame.data);
                 return decoded.consumed;
             },
             else => {
@@ -1440,6 +1458,7 @@ pub const QuicConnection = struct {
             .max_ack_delay = decoded.max_ack_delay,
             .disable_active_migration = decoded.disable_active_migration,
             .active_connection_id_limit = decoded.active_connection_id_limit,
+            .max_datagram_frame_size = decoded.max_datagram_frame_size,
         });
     }
 
@@ -1830,7 +1849,7 @@ pub const QuicConnection = struct {
     pub fn initiatePathValidation(self: *QuicConnection) types_mod.QuicError![8]u8 {
         const conn = self.internal_conn orelse return types_mod.QuicError.InvalidState;
         var challenge_data: [8]u8 = undefined;
-        std.crypto.random.bytes(&challenge_data);
+        compat.randomBytes(&challenge_data);
         conn.beginPathValidation(challenge_data);
         return challenge_data;
     }
@@ -1863,6 +1882,86 @@ pub const QuicConnection = struct {
     pub fn isPathValidationPending(self: *const QuicConnection) bool {
         const conn = self.internal_conn orelse return false;
         return conn.expected_path_response != null;
+    }
+
+    // --- Unreliable Datagrams (RFC 9221) ---
+
+    fn maxOutgoingDatagramSize(self: *const QuicConnection) u64 {
+        if (self.internal_conn) |conn| {
+            if (conn.remote_params) |remote| {
+                return remote.max_datagram_frame_size;
+            }
+        }
+        return (core_types.TransportParameters{}).max_datagram_frame_size;
+    }
+
+    fn maxIncomingDatagramSize(self: *const QuicConnection) u64 {
+        if (self.internal_conn) |conn| {
+            return conn.local_params.max_datagram_frame_size;
+        }
+        return (core_types.TransportParameters{}).max_datagram_frame_size;
+    }
+
+    /// Queue an unreliable datagram for transmission.
+    pub fn sendDatagram(self: *QuicConnection, data: []const u8) types_mod.QuicError!void {
+        if (self.state == .closed or self.state == .draining) {
+            return types_mod.QuicError.ConnectionClosed;
+        }
+
+        const max_size = self.maxOutgoingDatagramSize();
+        if (max_size == 0 or data.len > max_size) {
+            return types_mod.QuicError.BufferTooSmall;
+        }
+
+        const copy = self.allocator.dupe(u8, data) catch return types_mod.QuicError.OutOfMemory;
+        errdefer self.allocator.free(copy);
+
+        if (self.outgoing_datagrams.items.len >= MAX_DATAGRAM_QUEUE_LEN) {
+            const oldest = self.outgoing_datagrams.orderedRemove(0);
+            self.allocator.free(oldest);
+        }
+
+        self.outgoing_datagrams.append(self.allocator, copy) catch return types_mod.QuicError.OutOfMemory;
+    }
+
+    /// Pop the next queued outgoing datagram payload. Caller owns the returned slice.
+    pub fn popOutgoingDatagram(self: *QuicConnection) ?[]u8 {
+        if (self.outgoing_datagrams.items.len == 0) {
+            return null;
+        }
+        return self.outgoing_datagrams.orderedRemove(0);
+    }
+
+    /// Record a received datagram payload into the bounded incoming queue.
+    pub fn onIncomingDatagram(self: *QuicConnection, data: []const u8) types_mod.QuicError!void {
+        const max_size = self.maxIncomingDatagramSize();
+        if (max_size == 0 or data.len > max_size) {
+            return types_mod.QuicError.ProtocolViolation;
+        }
+
+        const copy = self.allocator.dupe(u8, data) catch return types_mod.QuicError.OutOfMemory;
+        errdefer self.allocator.free(copy);
+
+        if (self.incoming_datagrams.items.len >= MAX_DATAGRAM_QUEUE_LEN) {
+            const oldest = self.incoming_datagrams.orderedRemove(0);
+            self.allocator.free(oldest);
+        }
+
+        self.incoming_datagrams.append(self.allocator, copy) catch return types_mod.QuicError.OutOfMemory;
+    }
+
+    /// Copy the next received datagram into `out`, returning the byte count or null if empty.
+    pub fn recvDatagram(self: *QuicConnection, out: []u8) ?usize {
+        if (self.incoming_datagrams.items.len == 0) {
+            return null;
+        }
+
+        const dgram = self.incoming_datagrams.orderedRemove(0);
+        defer self.allocator.free(dgram);
+
+        const copy_len = @min(dgram.len, out.len);
+        @memcpy(out[0..copy_len], dgram[0..copy_len]);
+        return copy_len;
     }
 
     /// Close the connection gracefully
@@ -1910,6 +2009,16 @@ pub const QuicConnection = struct {
             ctx.deinit();
             self.allocator.destroy(ctx);
         }
+
+        for (self.outgoing_datagrams.items) |dgram| {
+            self.allocator.free(dgram);
+        }
+        self.outgoing_datagrams.deinit(self.allocator);
+
+        for (self.incoming_datagrams.items) |dgram| {
+            self.allocator.free(dgram);
+        }
+        self.incoming_datagrams.deinit(self.allocator);
 
         self.events.deinit(self.allocator);
         self.state = .closed;
@@ -6988,7 +7097,7 @@ test "path validation rejects mismatched response" {
     _ = try conn.initiatePathValidation();
 
     // Wrong response data
-    const wrong_data = [_]u8{0xff} ** 8;
+    const wrong_data: [8]u8 = @splat(0xff);
     const validated = conn.internal_conn.?.onPathResponse(wrong_data);
     try std.testing.expect(!validated);
     try std.testing.expect(conn.isPathValidationPending());
@@ -7024,4 +7133,115 @@ test "popPathResponseFrame encodes pending response from received challenge" {
 
     // Queue is now empty
     try std.testing.expect((try conn.popPathResponseFrame(&buf)) == null);
+}
+
+test "datagram send/recv queue round-trip and FIFO ordering" {
+    const allocator = std.testing.allocator;
+
+    const config = config_mod.QuicConfig.sshClient("127.0.0.1", "secret");
+    var conn = try QuicConnection.init(allocator, config);
+    defer conn.deinit();
+
+    try std.testing.expect(conn.popOutgoingDatagram() == null);
+    var recv_buf: [64]u8 = undefined;
+    try std.testing.expect(conn.recvDatagram(&recv_buf) == null);
+
+    try conn.sendDatagram("first-dgram");
+    try conn.sendDatagram("second-dgram");
+    try conn.sendDatagram("");
+
+    const out1 = conn.popOutgoingDatagram().?;
+    defer allocator.free(out1);
+    try std.testing.expectEqualStrings("first-dgram", out1);
+
+    const out2 = conn.popOutgoingDatagram().?;
+    defer allocator.free(out2);
+    try std.testing.expectEqualStrings("second-dgram", out2);
+
+    const out3 = conn.popOutgoingDatagram().?;
+    defer allocator.free(out3);
+    try std.testing.expectEqual(@as(usize, 0), out3.len);
+    try std.testing.expect(conn.popOutgoingDatagram() == null);
+
+    // Simulate wire transfer via DatagramFrame into incoming queue.
+    var wire_buf: [128]u8 = undefined;
+    const frame = frame_mod.DatagramFrame{ .has_length = true, .data = out1 };
+    const wire_len = try frame.encode(&wire_buf);
+    const decoded = try frame_mod.DatagramFrame.decode(wire_buf[0..wire_len]);
+    try conn.onIncomingDatagram(decoded.frame.data);
+    try conn.onIncomingDatagram("inbound-two");
+
+    const n1 = conn.recvDatagram(&recv_buf).?;
+    try std.testing.expectEqualStrings("first-dgram", recv_buf[0..n1]);
+
+    const n2 = conn.recvDatagram(&recv_buf).?;
+    try std.testing.expectEqualStrings("inbound-two", recv_buf[0..n2]);
+    try std.testing.expect(conn.recvDatagram(&recv_buf) == null);
+}
+
+test "datagram queues enforce bounded capacity and clean deinit" {
+    const allocator = std.testing.allocator;
+
+    const config = config_mod.QuicConfig.sshClient("127.0.0.1", "secret");
+    var conn = try QuicConnection.init(allocator, config);
+    defer conn.deinit();
+
+    var i: usize = 0;
+    while (i < MAX_DATAGRAM_QUEUE_LEN + 10) : (i += 1) {
+        var payload: [4]u8 = undefined;
+        std.mem.writeInt(u32, &payload, @intCast(i), .big);
+        try conn.sendDatagram(&payload);
+        try conn.onIncomingDatagram(&payload);
+    }
+
+    try std.testing.expectEqual(MAX_DATAGRAM_QUEUE_LEN, conn.outgoing_datagrams.items.len);
+    try std.testing.expectEqual(MAX_DATAGRAM_QUEUE_LEN, conn.incoming_datagrams.items.len);
+
+    // Oldest 10 entries were evicted; head should be entry 10.
+    const head_out = conn.popOutgoingDatagram().?;
+    defer allocator.free(head_out);
+    try std.testing.expectEqual(@as(u32, 10), std.mem.readInt(u32, head_out[0..4], .big));
+
+    var recv_buf: [16]u8 = undefined;
+    const n = conn.recvDatagram(&recv_buf).?;
+    try std.testing.expectEqual(@as(usize, 4), n);
+    try std.testing.expectEqual(@as(u32, 10), std.mem.readInt(u32, recv_buf[0..4], .big));
+}
+
+test "poll routes incoming DATAGRAM frames (0x30 and 0x31) to recvDatagram" {
+    const allocator = std.testing.allocator;
+
+    const config = config_mod.QuicConfig.sshClient("127.0.0.1", "secret");
+    var conn = try QuicConnection.init(allocator, config);
+    defer conn.deinit();
+
+    try conn.connect("127.0.0.1", 4433);
+    conn.internal_conn.?.markEstablished();
+    conn.state = .established;
+    try applyDefaultPeerTransportParams(&conn, allocator);
+
+    var sender = try udp_mod.UdpSocket.bindAny(allocator, 0);
+    defer sender.close();
+    const local_addr = try conn.socket.?.getLocalAddress();
+
+    var packet_buf: [256]u8 = undefined;
+    const header = packet_mod.ShortHeader{
+        .dest_conn_id = conn.internal_conn.?.local_conn_id,
+        .packet_number = 50,
+        .key_phase = false,
+    };
+    var pos = try header.encode(&packet_buf);
+    pos += try (frame_mod.DatagramFrame{ .has_length = true, .data = "with-len" }).encode(packet_buf[pos..]);
+    pos += try (frame_mod.DatagramFrame{ .has_length = false, .data = "tail-dgram" }).encode(packet_buf[pos..]);
+
+    _ = try sender.sendTo(packet_buf[0..pos], local_addr);
+    try conn.poll();
+
+    var out: [64]u8 = undefined;
+    const n1 = conn.recvDatagram(&out).?;
+    try std.testing.expectEqualStrings("with-len", out[0..n1]);
+
+    const n2 = conn.recvDatagram(&out).?;
+    try std.testing.expectEqualStrings("tail-dgram", out[0..n2]);
+    try std.testing.expect(conn.recvDatagram(&out) == null);
 }

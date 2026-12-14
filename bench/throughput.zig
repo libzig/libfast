@@ -4,6 +4,11 @@ const libfast = @import("libfast");
 const stream_mod = libfast.stream;
 const StreamManager = stream_mod.StreamManager;
 
+fn nowNs() u64 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    return @intCast(@max(0, std.Io.Clock.real.now(io).toNanoseconds()));
+}
+
 /// Benchmark: single-stream write throughput.
 /// Measures how fast data can be written into a stream's send buffer.
 fn benchStreamWrite(allocator: std.mem.Allocator, chunk_size: usize, total_bytes: usize) !u64 {
@@ -17,7 +22,7 @@ fn benchStreamWrite(allocator: std.mem.Allocator, chunk_size: usize, total_bytes
     defer allocator.free(chunk);
     @memset(chunk, 0x42);
 
-    var timer = try std.time.Timer.start();
+    const start = nowNs();
 
     var written: usize = 0;
     while (written < total_bytes) {
@@ -25,7 +30,7 @@ fn benchStreamWrite(allocator: std.mem.Allocator, chunk_size: usize, total_bytes
         written += n;
     }
 
-    return timer.read();
+    return @max(1, nowNs() -| start);
 }
 
 /// Benchmark: stream receive with in-order data.
@@ -40,7 +45,7 @@ fn benchStreamRecvInOrder(allocator: std.mem.Allocator, chunk_size: usize, total
     defer allocator.free(chunk);
     @memset(chunk, 0x55);
 
-    var timer = try std.time.Timer.start();
+    const start = nowNs();
 
     var offset: u64 = 0;
     while (offset < total_bytes) {
@@ -49,7 +54,7 @@ fn benchStreamRecvInOrder(allocator: std.mem.Allocator, chunk_size: usize, total
         offset += to_write;
     }
 
-    return timer.read();
+    return @max(1, nowNs() -| start);
 }
 
 /// Benchmark: varint encode/decode throughput.
@@ -57,7 +62,7 @@ fn benchVarint(iterations: usize) !u64 {
     var buf: [8]u8 = undefined;
     const test_values = [_]u64{ 0, 63, 64, 16383, 16384, 1073741823, 1073741824, libfast.varint.MAX_VARINT };
 
-    var timer = try std.time.Timer.start();
+    const start = nowNs();
 
     for (0..iterations) |_| {
         for (test_values) |val| {
@@ -67,7 +72,7 @@ fn benchVarint(iterations: usize) !u64 {
         }
     }
 
-    return timer.read();
+    return @max(1, nowNs() -| start);
 }
 
 pub fn main() !void {

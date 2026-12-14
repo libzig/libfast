@@ -22,11 +22,13 @@ pub const Stream = struct {
     send_buffer: std.ArrayListAligned(u8, null),
     send_offset: u64, // Next byte to send
     send_max: u64, // MAX_STREAM_DATA from peer (flow control limit)
+    fin_sent: bool = false,
 
     // Receive side
     recv_buffer: std.ArrayListAligned(u8, null),
     recv_offset: u64, // Next byte expected
     recv_max: u64, // Our MAX_STREAM_DATA to advertise
+    remote_final_size: ?u64 = null,
 
     // Out-of-order received data (offset -> data)
     recv_chunks: std.AutoHashMap(u64, []u8),
@@ -148,6 +150,9 @@ pub const Stream = struct {
 
             // Check if we can now deliver any buffered chunks
             try self.deliverBufferedChunks();
+            if (self.remote_final_size) |fin_sz| {
+                if (self.recv_offset >= fin_sz) self.closeRemote();
+            }
         } else if (offset > self.recv_offset) {
             // Out-of-order data - buffer it
             const chunk = try self.allocator.dupe(u8, data);
@@ -176,6 +181,14 @@ pub const Stream = struct {
         };
     }
 
+    /// Record FIN at exact final byte offset (handles out-of-order FIN packets).
+    pub fn markRemoteFin(self: *Self, final_offset: u64) void {
+        self.remote_final_size = final_offset;
+        if (self.recv_offset >= final_offset) {
+            self.closeRemote();
+        }
+    }
+
     /// Mark stream as half-closed (peer sent FIN)
     pub fn closeRemote(self: *Self) void {
         self.state = switch (self.state) {
@@ -199,8 +212,14 @@ pub const Stream = struct {
 
     /// Check if we should send FIN (stream is closing and all data sent)
     pub fn shouldSendFin(self: *const Self) bool {
-        return (self.state == .half_closed_local or self.state == .closed) and
-               self.send_buffer.items.len == 0;
+        return !self.fin_sent and
+            (self.state == .half_closed_local or self.state == .closed) and
+            self.send_buffer.items.len == 0;
+    }
+
+    /// Mark FIN as already transmitted
+    pub fn markFinSent(self: *Self) void {
+        self.fin_sent = true;
     }
 
     /// Check if stream has data available to read

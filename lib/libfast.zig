@@ -67,6 +67,12 @@ pub const tls_context = @import("libsafe").tls_context;
 
 // Transport
 pub const udp = @import("transport/udp.zig");
+pub const quic_transport = @import("transport.zig");
+pub const quic_frame = @import("frame.zig");
+pub const quic_packet = @import("packet.zig");
+pub const quic_connection = @import("connection.zig");
+pub const quic_stream = @import("stream.zig");
+pub const quic_crypto = @import("crypto.zig");
 
 // Re-export internal types for advanced use
 pub const ConnectionId = types.ConnectionId;

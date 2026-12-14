@@ -736,14 +736,26 @@ pub const Connection = struct {
         self.processAckDetailedInSpace(.application, largest_acked, ack_delay);
     }
 
+    pub fn processAckDetailedAt(self: *Connection, largest_acked: u64, ack_delay: u64, now: time.Instant) void {
+        self.processAckDetailedInSpaceAt(.application, largest_acked, ack_delay, now);
+    }
+
     pub fn processAckDetailedInSpace(
         self: *Connection,
         space: RecoverySpace,
         largest_acked: u64,
         ack_delay: u64,
     ) void {
-        const now = time.Instant.now();
+        self.processAckDetailedInSpaceAt(space, largest_acked, ack_delay, time.Instant.now());
+    }
 
+    pub fn processAckDetailedInSpaceAt(
+        self: *Connection,
+        space: RecoverySpace,
+        largest_acked: u64,
+        ack_delay: u64,
+        now: time.Instant,
+    ) void {
         var ack_result = self.loss_detection.onAckReceived(
             space,
             largest_acked,
@@ -896,14 +908,27 @@ pub const Connection = struct {
         self.trackPacketSentInSpace(.application, packet_size, ack_eliciting);
     }
 
+    pub fn trackPacketSentAt(self: *Connection, packet_size: usize, ack_eliciting: bool, now: time.Instant) void {
+        self.trackPacketSentInSpaceAt(.application, packet_size, ack_eliciting, now);
+    }
+
     pub fn trackPacketSentInSpace(
         self: *Connection,
         space: RecoverySpace,
         packet_size: usize,
         ack_eliciting: bool,
     ) void {
+        self.trackPacketSentInSpaceAt(space, packet_size, ack_eliciting, time.Instant.now());
+    }
+
+    pub fn trackPacketSentInSpaceAt(
+        self: *Connection,
+        space: RecoverySpace,
+        packet_size: usize,
+        ack_eliciting: bool,
+        now: time.Instant,
+    ) void {
         const pn = self.nextPacketNumber();
-        const now = time.Instant.now();
         const sent = loss_detection.SentPacket.init(pn, now, packet_size, ack_eliciting);
 
         self.loss_detection.onPacketSent(space, sent) catch {};
@@ -1929,14 +1954,14 @@ test "replaying ACK advances loss frontier without requeueing already lost packe
     defer conn.deinit();
     conn.markEstablished();
 
-    conn.trackPacketSent(900, true); // pn 0
-    conn.trackPacketSent(1000, true); // pn 1
-    conn.trackPacketSent(1100, true); // pn 2
-    conn.trackPacketSent(1200, true); // pn 3
-    conn.trackPacketSent(1300, true); // pn 4
+    const base = time.Instant{ .micros = 1_000_000 };
+    conn.trackPacketSentAt(900, true, base); // pn 0
+    conn.trackPacketSentAt(1000, true, base); // pn 1
+    conn.trackPacketSentAt(1100, true, base); // pn 2
+    conn.trackPacketSentAt(1200, true, base); // pn 3
+    conn.trackPacketSentAt(1300, true, base); // pn 4
 
-    // First ACK induces loss-driven retransmission scheduling.
-    conn.processAckDetailed(4, 0);
+    conn.processAckDetailedAt(4, 0, base.add(100));
 
     var first_count: usize = 0;
     var saw_zero = false;
@@ -1945,20 +1970,18 @@ test "replaying ACK advances loss frontier without requeueing already lost packe
         if (req.packet_number == 0) saw_zero = true;
         first_count += 1;
     }
-    try std.testing.expect(first_count > 0);
+    try std.testing.expectEqual(@as(usize, 1), first_count);
     try std.testing.expect(saw_zero);
 
-    // Replaying identical ACK should not enqueue duplicates.
-    conn.processAckDetailed(4, 0);
+    conn.processAckDetailedAt(4, 0, base.add(200));
 
     var replay_count: usize = 0;
     while (conn.popRetransmission()) |req| {
         try std.testing.expect(!req.is_probe);
-        // Packet #0 was already scheduled in first round.
         try std.testing.expect(req.packet_number != 0);
         replay_count += 1;
     }
-    try std.testing.expect(replay_count > 0);
+    try std.testing.expectEqual(@as(usize, 3), replay_count);
 }
 
 test "loss retransmission queue preserves round ordering across ACK rounds" {

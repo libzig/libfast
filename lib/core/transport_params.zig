@@ -37,6 +37,7 @@ pub const TransportParamId = enum(u64) {
     active_connection_id_limit = 0x0e,
     initial_source_connection_id = 0x0f,
     retry_source_connection_id = 0x10,
+    max_datagram_frame_size = 0x20,
 
     _,
 };
@@ -87,6 +88,9 @@ pub const TransportParams = struct {
 
     /// Stateless reset token
     stateless_reset_token: ?[16]u8 = null,
+
+    /// Maximum datagram frame size (RFC 9221)
+    max_datagram_frame_size: u64 = 65535,
 
     /// Initialize with default values
     pub fn init() TransportParams {
@@ -191,6 +195,8 @@ pub const TransportParams = struct {
             try encodeU64Param(&buf, allocator, @intFromEnum(TransportParamId.active_connection_id_limit), self.active_connection_id_limit);
         }
 
+        try encodeU64Param(&buf, allocator, @intFromEnum(TransportParamId.max_datagram_frame_size), self.max_datagram_frame_size);
+
         // Disable active migration (zero-length parameter)
         if (self.disable_active_migration) {
             var id_buf: [8]u8 = undefined;
@@ -223,6 +229,7 @@ pub const TransportParams = struct {
         var seen_max_ack_delay = false;
         var seen_disable_active_migration = false;
         var seen_active_connection_id_limit = false;
+        var seen_max_datagram_frame_size = false;
 
         while (offset < data.len) {
             // Read parameter ID
@@ -313,6 +320,11 @@ pub const TransportParams = struct {
                     seen_disable_active_migration = true;
                     if (param_len != 0) return error.InvalidLength;
                     params.disable_active_migration = true;
+                },
+                .max_datagram_frame_size => {
+                    if (seen_max_datagram_frame_size) return error.DuplicateParameter;
+                    seen_max_datagram_frame_size = true;
+                    params.max_datagram_frame_size = try decodeSingleVarInt(param_data);
                 },
                 else => {
                     // Unknown parameter - ignore per RFC 9000
@@ -543,4 +555,29 @@ test "Transport params reject active_connection_id_limit below two" {
     offset += value_len;
 
     try std.testing.expectError(error.ProtocolViolation, TransportParams.decode(allocator, data[0..offset]));
+}
+
+test "Transport params max_datagram_frame_size round trip and default" {
+    const allocator = std.testing.allocator;
+
+    const defaults = TransportParams.init();
+    try std.testing.expectEqual(@as(u64, 65535), defaults.max_datagram_frame_size);
+
+    var params = TransportParams.init();
+    params.max_datagram_frame_size = 1200;
+
+    const encoded = try params.encode(allocator);
+    defer allocator.free(encoded);
+
+    const decoded = try TransportParams.decode(allocator, encoded);
+    try std.testing.expectEqual(@as(u64, 1200), decoded.max_datagram_frame_size);
+
+    var disabled = TransportParams.init();
+    disabled.max_datagram_frame_size = 0;
+
+    const encoded_disabled = try disabled.encode(allocator);
+    defer allocator.free(encoded_disabled);
+
+    const decoded_disabled = try TransportParams.decode(allocator, encoded_disabled);
+    try std.testing.expectEqual(@as(u64, 0), decoded_disabled.max_datagram_frame_size);
 }

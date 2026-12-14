@@ -37,6 +37,7 @@ pub const Frame = union(enum) {
     path_response: PathResponseFrame,
     connection_close: ConnectionCloseFrame,
     handshake_done: HandshakeDoneFrame,
+    datagram: DatagramFrame,
 };
 
 /// PADDING frame (0x00)
@@ -886,6 +887,59 @@ pub const HandshakeDoneFrame = struct {
     }
 };
 
+/// DATAGRAM frame (0x30-0x31, RFC 9221)
+pub const DatagramFrame = struct {
+    has_length: bool = true,
+    data: []const u8,
+
+    pub fn encode(self: DatagramFrame, buf: []u8) FrameError!usize {
+        var pos: usize = 0;
+        const frame_type: u64 = if (self.has_length) 0x31 else 0x30;
+        pos += try varint.encode(frame_type, buf[pos..]);
+        if (self.has_length) {
+            pos += try varint.encode(self.data.len, buf[pos..]);
+        }
+        if (pos + self.data.len > buf.len) return error.BufferTooSmall;
+        @memcpy(buf[pos..][0..self.data.len], self.data);
+        pos += self.data.len;
+        return pos;
+    }
+
+    pub fn decode(buf: []const u8) FrameError!struct { frame: DatagramFrame, consumed: usize } {
+        var pos: usize = 0;
+
+        const type_result = try varint.decode(buf[pos..]);
+        pos += type_result.len;
+
+        const has_length = switch (type_result.value) {
+            0x30 => false,
+            0x31 => true,
+            else => return error.InvalidFrameType,
+        };
+
+        var data: []const u8 = undefined;
+        if (has_length) {
+            const len_result = try varint.decode(buf[pos..]);
+            pos += len_result.len;
+            const data_len: usize = std.math.cast(usize, len_result.value) orelse return error.UnexpectedEof;
+            if (data_len > buf.len - pos) return error.UnexpectedEof;
+            data = buf[pos..][0..data_len];
+            pos += data_len;
+        } else {
+            data = buf[pos..];
+            pos = buf.len;
+        }
+
+        return .{
+            .frame = DatagramFrame{
+                .has_length = has_length,
+                .data = data,
+            },
+            .consumed = pos,
+        };
+    }
+};
+
 // Tests
 
 test "stream frame encode/decode" {
@@ -1590,7 +1644,70 @@ test "frame decode fuzz smoke" {
             0x1b => _ = PathResponseFrame.decode(sample) catch continue,
             0x1c, 0x1d => _ = ConnectionCloseFrame.decode(sample) catch continue,
             0x1e => _ = HandshakeDoneFrame.decode(sample) catch continue,
+            0x30, 0x31 => _ = DatagramFrame.decode(sample) catch continue,
             else => {},
         }
     }
+}
+
+test "datagram frame encode/decode without length (0x30)" {
+    var buf: [64]u8 = undefined;
+    const frame = DatagramFrame{
+        .has_length = false,
+        .data = "unreliable-payload",
+    };
+
+    const len = try frame.encode(&buf);
+    try std.testing.expectEqual(@as(u8, 0x30), buf[0]);
+    try std.testing.expectEqual(1 + frame.data.len, len);
+
+    const decoded = try DatagramFrame.decode(buf[0..len]);
+    try std.testing.expect(!decoded.frame.has_length);
+    try std.testing.expectEqualStrings(frame.data, decoded.frame.data);
+    try std.testing.expectEqual(len, decoded.consumed);
+}
+
+test "datagram frame encode/decode with length (0x31)" {
+    var buf: [64]u8 = undefined;
+    const frame = DatagramFrame{
+        .has_length = true,
+        .data = "hello-dgram",
+    };
+
+    const len = try frame.encode(&buf);
+    try std.testing.expectEqual(@as(u8, 0x31), buf[0]);
+    try std.testing.expectEqual(2 + frame.data.len, len);
+
+    // Append trailing PING frame byte to verify length-delimited consumption.
+    buf[len] = 0x01;
+    const decoded = try DatagramFrame.decode(buf[0 .. len + 1]);
+    try std.testing.expect(decoded.frame.has_length);
+    try std.testing.expectEqualStrings(frame.data, decoded.frame.data);
+    try std.testing.expectEqual(len, decoded.consumed);
+}
+
+test "datagram frame encode/decode edge cases and errors" {
+    var buf: [16]u8 = undefined;
+
+    const empty_no_len = DatagramFrame{ .has_length = false, .data = "" };
+    const len0 = try empty_no_len.encode(&buf);
+    try std.testing.expectEqual(@as(usize, 1), len0);
+    const dec0 = try DatagramFrame.decode(buf[0..len0]);
+    try std.testing.expect(!dec0.frame.has_length);
+    try std.testing.expectEqual(@as(usize, 0), dec0.frame.data.len);
+
+    const empty_with_len = DatagramFrame{ .has_length = true, .data = "" };
+    const len1 = try empty_with_len.encode(&buf);
+    try std.testing.expectEqual(@as(usize, 2), len1);
+    const dec1 = try DatagramFrame.decode(buf[0..len1]);
+    try std.testing.expect(dec1.frame.has_length);
+    try std.testing.expectEqual(@as(usize, 0), dec1.frame.data.len);
+
+    try std.testing.expectError(error.InvalidFrameType, DatagramFrame.decode(&[_]u8{0x01}));
+    try std.testing.expectError(error.UnexpectedEof, DatagramFrame.decode(&[_]u8{ 0x31, 0x05, 'a', 'b' }));
+    try std.testing.expectError(error.UnexpectedEof, DatagramFrame.decode(&[_]u8{0x31}));
+
+    var tiny: [2]u8 = undefined;
+    const big = DatagramFrame{ .has_length = true, .data = "abcd" };
+    try std.testing.expectError(error.BufferTooSmall, big.encode(&tiny));
 }

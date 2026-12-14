@@ -1,11 +1,11 @@
 .{
     .name = .libfast,
-    .version = "0.0.17",
+    .version = "0.0.18",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .libsafe = .{
-            .url = "git+https://github.com/libzig/libsafe#0.0.9",
-            .hash = "libsafe-0.0.9-ucZASFMfBADalSoXADABAOHwG7yPXE3Uk5drx59lqbaV",
+            .url = "git+https://github.com/libzig/libsafe?ref=0.0.10#da1770b6c034ac1dbe4b6e9eef92ec9ee7f587be",
+            .hash = "libsafe-0.0.10-ucZASCc5BACJ4_9vTCvhpPMRXY67rLN9TRtocpvAjRS0",
         },
     },
     .paths = .{

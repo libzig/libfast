@@ -89,10 +89,16 @@ pub const FrameType = enum(u64) {
     connection_close = 0x1c,
     connection_close_app = 0x1d,
     handshake_done = 0x1e,
+    datagram = 0x30,
+    datagram_len = 0x31,
     _,
 
     pub fn isStreamFrame(frame_type: u64) bool {
         return (frame_type >= 0x08 and frame_type <= 0x0f);
+    }
+
+    pub fn isDatagramFrame(frame_type: u64) bool {
+        return frame_type == 0x30 or frame_type == 0x31;
     }
 };
 
@@ -218,6 +224,8 @@ pub const TransportParameters = struct {
     initial_source_connection_id: ?ConnectionId = null,
     /// Retry source connection ID
     retry_source_connection_id: ?ConnectionId = null,
+    /// Maximum datagram frame size (RFC 9221)
+    max_datagram_frame_size: u64 = 65535,
 };
 
 test "ConnectionId creation" {
