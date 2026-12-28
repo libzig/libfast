@@ -154,7 +154,7 @@ pub const Stream = struct {
                 if (self.recv_offset >= fin_sz) self.closeRemote();
             }
         } else if (offset > self.recv_offset) {
-            // Out-of-order data - buffer it
+            if (self.recv_chunks.contains(offset)) return;
             const chunk = try self.allocator.dupe(u8, data);
             try self.recv_chunks.put(offset, chunk);
         }

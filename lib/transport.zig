@@ -61,6 +61,7 @@ const SentStreamFrame = struct {
     pn: u32,
     sent_ms: i64,
     encoded: []u8,
+    fast_retransmit: bool = false,
 };
 
 fn monotonicMs() i64 {
@@ -87,6 +88,8 @@ pub const QuicTransport = struct {
     new_remote_streams: std.ArrayList(u64) = .empty,
     unacked_frames: std.ArrayList(SentStreamFrame) = .empty,
     last_ack_sent: u32 = 0,
+    ack_needed: bool = false,
+    packets_since_ack: u32 = 0,
 
     const Self = @This();
 
@@ -229,9 +232,14 @@ pub const QuicTransport = struct {
             self.peer_address = src_addr;
         }
         try self.processPacketStrict(data);
-        // Authenticated packet from a new source migrates peer_address automatically
         if (src_addr) |addr| {
             self.peer_address = addr;
+        }
+        if (self.ack_needed and self.packets_since_ack >= 16) {
+            self.sendAck() catch {};
+            self.ack_needed = false;
+            self.packets_since_ack = 0;
+            self.last_ack_sent = self.connection.largest_received_packet;
         }
         self.sendWindowUpdates() catch {};
     }
@@ -358,6 +366,7 @@ pub const QuicTransport = struct {
         }
 
         var offset: usize = 0;
+        var ack_eliciting = false;
 
         while (offset < payload.len) {
             const frame_type = frame.FrameType.decode(payload[offset..]) catch |err| {
@@ -367,11 +376,12 @@ pub const QuicTransport = struct {
 
             switch (frame_type) {
                 .ping => {
-                    // PING frame — no payload, just acknowledge receipt
+                    ack_eliciting = true;
                     offset += 1;
                 },
 
                 .stream => {
+                    ack_eliciting = true;
                     const stream_frame = frame.StreamFrame.decode(
                         self.allocator,
                         payload[offset..],
@@ -406,6 +416,7 @@ pub const QuicTransport = struct {
                 },
 
                 .datagram => {
+                    ack_eliciting = true;
                     const decoded = frame.DatagramFrame.decode(self.allocator, payload[offset..]) catch return;
                     if (self.incoming_datagrams.items.len < 512) {
                         self.incoming_datagrams.append(self.allocator, @constCast(decoded.frame.data)) catch {
@@ -418,6 +429,7 @@ pub const QuicTransport = struct {
                 },
 
                 .max_stream_data => {
+                    ack_eliciting = true;
                     const max_data_frame = try frame.MaxStreamDataFrame.decode(payload[offset..]);
                     if (self.connection.getStream(max_data_frame.stream_id)) |stream| {
                         stream.updateSendMax(max_data_frame.maximum_stream_data);
@@ -428,8 +440,10 @@ pub const QuicTransport = struct {
                 .ack => {
                     const ack_frame = try frame.AckFrame.decode(payload[offset..]);
                     const ack_pn: u32 = @intCast(ack_frame.largest_acknowledged);
+                    const has_sack = (ack_frame.ack_delay & Connection.SACK_FLAG) != 0;
+                    const sack_mask = ack_frame.ack_delay & Connection.SACK_MASK;
                     self.connection.recordAckedPacket(ack_pn);
-                    self.pruneAckedFrames(ack_pn);
+                    self.pruneAckedFrames(ack_pn, has_sack, sack_mask);
                     offset += try ackFrameLength(payload[offset..]);
                 },
 
@@ -438,6 +452,10 @@ pub const QuicTransport = struct {
                     return;
                 },
             }
+        }
+        if (ack_eliciting) {
+            self.ack_needed = true;
+            self.packets_since_ack += 1;
         }
     }
 
@@ -588,28 +606,42 @@ pub const QuicTransport = struct {
             }
         }
 
-        // Retransmit any unacked stream frames older than 120ms.
+        // Retransmit fast-retransmit or expired unacked frames.
         try self.retransmitExpired();
 
-        // Send ACK if we received new packets since last ACK.
-        if (self.connection.largest_received_packet > self.last_ack_sent) {
+        // Send SACK if ack-eliciting packets arrived since last ACK.
+        if (self.ack_needed) {
             try self.sendAck();
+            self.ack_needed = false;
+            self.packets_since_ack = 0;
             self.last_ack_sent = self.connection.largest_received_packet;
         }
 
-        // Send MAX_STREAM_DATA updates (sliding window flow control)
+        // Send MAX_STREAM_DATA updates (tracked for reliable delivery).
         try self.sendWindowUpdates();
     }
 
-    fn pruneAckedFrames(self: *Self, ack_pn: u32) void {
+    fn pruneAckedFrames(self: *Self, ack_pn: u32, has_sack: bool, sack_mask: u64) void {
         var i: usize = 0;
         while (i < self.unacked_frames.items.len) {
-            if (self.unacked_frames.items[i].pn <= ack_pn) {
-                self.allocator.free(self.unacked_frames.items[i].encoded);
-                _ = self.unacked_frames.orderedRemove(i);
-            } else {
-                i += 1;
+            const item = &self.unacked_frames.items[i];
+            if (item.pn <= ack_pn) {
+                if (!has_sack) {
+                    self.allocator.free(item.encoded);
+                    _ = self.unacked_frames.orderedRemove(i);
+                    continue;
+                }
+                const delta = ack_pn - item.pn;
+                if (delta < Connection.SACK_BITS and ((sack_mask >> @intCast(delta)) & 1) != 0) {
+                    self.allocator.free(item.encoded);
+                    _ = self.unacked_frames.orderedRemove(i);
+                    continue;
+                }
+                if (delta >= 3) {
+                    item.fast_retransmit = true;
+                }
             }
+            i += 1;
         }
     }
 
@@ -618,11 +650,13 @@ pub const QuicTransport = struct {
         const now = monotonicMs();
         var resent: usize = 0;
         for (self.unacked_frames.items) |*item| {
-            if (now - item.sent_ms >= 120) {
+            const age = now - item.sent_ms;
+            if ((item.fast_retransmit and age >= 15) or age >= 120) {
                 item.pn = try self.sendPacketReturnPn(item.encoded);
                 item.sent_ms = now;
+                item.fast_retransmit = false;
                 resent += 1;
-                if (resent >= 16) break;
+                if (resent >= 32) break;
             }
         }
     }
@@ -632,6 +666,7 @@ pub const QuicTransport = struct {
         var stream_it = self.connection.streams.iterator();
         while (stream_it.next()) |entry| {
             const stream = entry.value_ptr.*;
+            if (stream.state != .open and stream.state != .half_closed_local) continue;
             if (stream.needsMaxStreamDataUpdate()) {
                 const new_max = stream.slideRecvWindow();
                 const max_data_frame = frame.MaxStreamDataFrame{
@@ -640,7 +675,14 @@ pub const QuicTransport = struct {
                 };
                 var max_data_buf: [17]u8 = undefined;
                 const encoded_len = try max_data_frame.encode(&max_data_buf);
-                try self.sendPacket(max_data_buf[0..encoded_len]);
+                const owned = try self.allocator.dupe(u8, max_data_buf[0..encoded_len]);
+                errdefer self.allocator.free(owned);
+                const pn = try self.sendPacketReturnPn(owned);
+                try self.unacked_frames.append(self.allocator, .{
+                    .pn = pn,
+                    .sent_ms = monotonicMs(),
+                    .encoded = owned,
+                });
             }
         }
     }
@@ -689,10 +731,11 @@ pub const QuicTransport = struct {
         }
     }
 
-    /// Send ACK frame
+    /// Send ACK frame with 61-bit selective ACK mask
     fn sendAck(self: *Self) !void {
         const ack_frame = frame.AckFrame{
             .largest_acknowledged = @intCast(self.connection.getAckNumber()),
+            .ack_delay = self.connection.getSackField(),
         };
 
         var buffer: [64]u8 = undefined;
@@ -852,4 +895,150 @@ test "QuicTransport - localhost UDP streams and RFC 9221 datagrams" {
     try server.sendClose();
     try client.poll(200);
     try testing.expect(client.isRemoteClosed());
+}
+
+test "QuicTransport - recovers from dropped mid-burst stream packets via SACK" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const srv_sock = try sock_compat.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
+    defer sock_compat.close(srv_sock);
+    const cli_sock = try sock_compat.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
+    defer sock_compat.close(cli_sock);
+
+    var srv_bind = posix.sockaddr.in{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+    if (linux.errno(linux.bind(srv_sock, @ptrCast(&srv_bind), @sizeOf(posix.sockaddr.in))) != .SUCCESS) return error.BindFailed;
+    var srv_addr: posix.sockaddr.storage = std.mem.zeroes(posix.sockaddr.storage);
+    var srv_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+    if (linux.errno(linux.getsockname(srv_sock, @ptrCast(&srv_addr), &srv_len)) != .SUCCESS) return error.GetsocknameFailed;
+
+    var cli_bind = posix.sockaddr.in{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+    if (linux.errno(linux.bind(cli_sock, @ptrCast(&cli_bind), @sizeOf(posix.sockaddr.in))) != .SUCCESS) return error.BindFailed;
+    var cli_addr: posix.sockaddr.storage = std.mem.zeroes(posix.sockaddr.storage);
+    var cli_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+    if (linux.errno(linux.getsockname(cli_sock, @ptrCast(&cli_addr), &cli_len)) != .SUCCESS) return error.GetsocknameFailed;
+
+    const client_secret: [32]u8 = @splat(0x55);
+    const server_secret: [32]u8 = @splat(0x66);
+
+    var server = try QuicTransport.init(allocator, srv_sock, "srv-loss", "cli-loss", client_secret, server_secret, true, cli_addr);
+    defer server.deinit();
+    var client = try QuicTransport.init(allocator, cli_sock, "cli-loss", "srv-loss", client_secret, server_secret, false, srv_addr);
+    defer client.deinit();
+
+    const sid = try client.openStream();
+    const payload = try allocator.alloc(u8, 20 * 1200);
+    defer allocator.free(payload);
+    for (payload, 0..) |*b, idx| b.* = @intCast((idx * 17 + 3) & 0xff);
+
+    const stream = client.connection.getStream(sid).?;
+    try stream.write(payload);
+    try client.flush();
+
+    // Drain initial burst from server UDP socket, deliberately dropping packets 2, 5, 9, 14.
+    var pkt_buf: [2048]u8 = undefined;
+    var pkt_idx: usize = 0;
+    while (true) {
+        const n = sock_compat.recvfrom(srv_sock, &pkt_buf, posix.MSG.DONTWAIT, null, null) catch break;
+        const drop = (pkt_idx == 2 or pkt_idx == 5 or pkt_idx == 9 or pkt_idx == 14);
+        pkt_idx += 1;
+        if (drop) continue;
+        try server.feedPacket(pkt_buf[0..n], cli_addr);
+    }
+    try testing.expect(pkt_idx >= 20);
+    try server.flush();
+
+    var received: std.ArrayList(u8) = .empty;
+    defer received.deinit(allocator);
+    var rbuf: [8192]u8 = undefined;
+
+    const deadline = monotonicMs() + 2000;
+    while (received.items.len < payload.len and monotonicMs() < deadline) {
+        try client.poll(15);
+        try client.flush();
+        try server.poll(15);
+        try server.flush();
+        while (true) {
+            const rn = server.receiveFromStream(sid, &rbuf) catch 0;
+            if (rn == 0) break;
+            try received.appendSlice(allocator, rbuf[0..rn]);
+        }
+    }
+
+    try testing.expectEqual(payload.len, received.items.len);
+    try testing.expectEqualSlices(u8, payload, received.items);
+}
+
+test "QuicTransport - retransmits dropped MAX_STREAM_DATA window update" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const srv_sock = try sock_compat.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
+    defer sock_compat.close(srv_sock);
+    const cli_sock = try sock_compat.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
+    defer sock_compat.close(cli_sock);
+
+    var srv_bind = posix.sockaddr.in{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+    if (linux.errno(linux.bind(srv_sock, @ptrCast(&srv_bind), @sizeOf(posix.sockaddr.in))) != .SUCCESS) return error.BindFailed;
+    var srv_addr: posix.sockaddr.storage = std.mem.zeroes(posix.sockaddr.storage);
+    var srv_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+    if (linux.errno(linux.getsockname(srv_sock, @ptrCast(&srv_addr), &srv_len)) != .SUCCESS) return error.GetsocknameFailed;
+
+    var cli_bind = posix.sockaddr.in{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+    if (linux.errno(linux.bind(cli_sock, @ptrCast(&cli_bind), @sizeOf(posix.sockaddr.in))) != .SUCCESS) return error.BindFailed;
+    var cli_addr: posix.sockaddr.storage = std.mem.zeroes(posix.sockaddr.storage);
+    var cli_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+    if (linux.errno(linux.getsockname(cli_sock, @ptrCast(&cli_addr), &cli_len)) != .SUCCESS) return error.GetsocknameFailed;
+
+    const client_secret: [32]u8 = @splat(0x77);
+    const server_secret: [32]u8 = @splat(0x88);
+
+    var server = try QuicTransport.init(allocator, srv_sock, "srv-win1", "cli-win1", client_secret, server_secret, true, cli_addr);
+    defer server.deinit();
+    var client = try QuicTransport.init(allocator, cli_sock, "cli-win1", "srv-win1", client_secret, server_secret, false, srv_addr);
+    defer client.deinit();
+
+    const sid = try client.openStream();
+    const s_cli = client.connection.getStream(sid).?;
+    try s_cli.write("init");
+    try client.flush();
+    try server.poll(50);
+
+    // Simulate server consuming past half the initial window so MAX_STREAM_DATA fires, then drop it.
+    const s_srv = server.connection.getStream(sid).?;
+    s_srv.recv_offset = Stream.initial_window / 2 + 4096;
+    const expected_max = s_srv.recv_offset + Stream.initial_window;
+    try server.sendWindowUpdates();
+
+    // Discard the first MAX_STREAM_DATA packet on the client UDP socket.
+    var drop_buf: [2048]u8 = undefined;
+    const dropped = sock_compat.recvfrom(cli_sock, &drop_buf, posix.MSG.DONTWAIT, null, null) catch 0;
+    try testing.expect(dropped > 0);
+    try testing.expectEqual(Stream.initial_window, s_cli.send_max);
+
+    // Wait for retransmission to deliver MAX_STREAM_DATA and advance send_max.
+    const deadline = monotonicMs() + 1000;
+    while (s_cli.send_max < expected_max and monotonicMs() < deadline) {
+        try server.flush();
+        try client.poll(25);
+        try client.flush();
+        try server.poll(25);
+    }
+    try testing.expectEqual(expected_max, s_cli.send_max);
 }

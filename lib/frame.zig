@@ -241,41 +241,40 @@ pub const MaxStreamDataFrame = struct {
     }
 };
 
-/// ACK Frame (simplified - just largest acknowledged)
+/// ACK Frame with optional 61-bit selective ACK mask in `ack_delay`.
 pub const AckFrame = struct {
     largest_acknowledged: u64,
+    ack_delay: u64 = 0,
 
     pub fn encode(self: AckFrame, buffer: []u8) !usize {
-        if (buffer.len < 10) return error.BufferTooSmall;
+        const needed = 1 + varIntSize(self.largest_acknowledged) + varIntSize(self.ack_delay) + 1;
+        if (buffer.len < needed) return error.BufferTooSmall;
 
         var offset: usize = 0;
-
-        // Type
         buffer[offset] = @intFromEnum(FrameType.ack);
         offset += 1;
-
-        // Largest Acknowledged
         offset += encodeVarInt(self.largest_acknowledged, buffer[offset..]);
-
-        // ACK Delay (simplified - set to 0)
+        offset += encodeVarInt(self.ack_delay, buffer[offset..]);
         offset += encodeVarInt(0, buffer[offset..]);
-
-        // ACK Range Count (simplified - 0 ranges)
-        offset += encodeVarInt(0, buffer[offset..]);
-
         return offset;
     }
 
     pub fn decode(buffer: []const u8) !AckFrame {
         if (buffer.len < 2) return error.BufferTooSmall;
 
-        const offset: usize = 1; // Skip type byte
-
-        // Largest Acknowledged
+        var offset: usize = 1;
         const largest_ack_result = try decodeVarInt(buffer[offset..]);
+        offset += largest_ack_result.bytes;
+
+        var ack_delay: u64 = 0;
+        if (offset < buffer.len) {
+            const delay_result = try decodeVarInt(buffer[offset..]);
+            ack_delay = delay_result.value;
+        }
 
         return AckFrame{
             .largest_acknowledged = largest_ack_result.value,
+            .ack_delay = ack_delay,
         };
     }
 };

@@ -19,10 +19,16 @@ pub const Connection = struct {
     next_packet_number: u32,
     largest_received_packet: u32,
     largest_acked_packet: u32,
+    has_received_packet: bool = false,
+    recv_mask: u64 = 0,
 
     /// Connection IDs
     local_conn_id: []const u8,
     remote_conn_id: []const u8,
+
+    pub const SACK_FLAG: u64 = @as(u64, 1) << 61;
+    pub const SACK_MASK: u64 = SACK_FLAG - 1;
+    pub const SACK_BITS: u32 = 61;
 
     const Self = @This();
 
@@ -146,11 +152,32 @@ pub const Connection = struct {
         return pn;
     }
 
-    /// Record received packet number
+    /// Record received packet number in the 61-packet SACK bitmap.
     pub fn recordReceivedPacket(self: *Self, packet_number: u32) void {
-        if (packet_number > self.largest_received_packet) {
+        if (!self.has_received_packet) {
+            self.has_received_packet = true;
             self.largest_received_packet = packet_number;
+            self.recv_mask = 1;
+            return;
         }
+        if (packet_number > self.largest_received_packet) {
+            const shift = packet_number - self.largest_received_packet;
+            self.recv_mask = if (shift >= SACK_BITS)
+                1
+            else
+                ((self.recv_mask << @intCast(shift)) | 1) & SACK_MASK;
+            self.largest_received_packet = packet_number;
+        } else {
+            const delta = self.largest_received_packet - packet_number;
+            if (delta < SACK_BITS) {
+                self.recv_mask |= (@as(u64, 1) << @intCast(delta));
+            }
+        }
+    }
+
+    /// Encode the SACK sentinel flag and 61-bit receive bitmap.
+    pub fn getSackField(self: *const Self) u64 {
+        return SACK_FLAG | (self.recv_mask & SACK_MASK);
     }
 
     /// Record ACKed packet
