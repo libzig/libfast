@@ -1,6 +1,97 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Stream = @import("stream.zig").Stream;
+const frame = @import("frame.zig");
+const scheduler = @import("core/scheduler.zig");
+
+pub const PeerCidEntry = struct {
+    seq: u64 = 0,
+    cid: [8]u8 = @splat(0),
+    active: bool = false,
+};
+
+/// 256-packet sliding receive bitmap producing exact RFC 9000 multi-range ACK frames.
+pub const RecvPacketWindow = struct {
+    pub const WINDOW_BITS: u32 = 256;
+    has_any: bool = false,
+    largest: u32 = 0,
+    bits: [4]u64 = @splat(0),
+
+    fn setBit(self: *RecvPacketWindow, delta: u32) void {
+        if (delta >= WINDOW_BITS) return;
+        self.bits[delta >> 6] |= (@as(u64, 1) << @intCast(delta & 63));
+    }
+
+    pub fn hasBit(self: *const RecvPacketWindow, delta: u32) bool {
+        if (delta >= WINDOW_BITS) return false;
+        return ((self.bits[delta >> 6] >> @intCast(delta & 63)) & 1) != 0;
+    }
+
+    fn shiftLeft(self: *RecvPacketWindow, shift: u32) void {
+        if (shift == 0) return;
+        if (shift >= WINDOW_BITS) {
+            self.bits = @splat(0);
+            return;
+        }
+        const word_shift = shift >> 6;
+        const bit_shift: u6 = @intCast(shift & 63);
+        var next: [4]u64 = @splat(0);
+        for (0..4) |i| {
+            if (i < word_shift) continue;
+            const src_i = i - word_shift;
+            var v = self.bits[src_i] << bit_shift;
+            if (bit_shift != 0 and src_i > 0) {
+                v |= self.bits[src_i - 1] >> @intCast(64 - @as(u7, bit_shift));
+            }
+            next[i] = v;
+        }
+        self.bits = next;
+    }
+
+    pub fn record(self: *RecvPacketWindow, pn: u32) void {
+        if (!self.has_any) {
+            self.has_any = true;
+            self.largest = pn;
+            self.bits = .{ 1, 0, 0, 0 };
+            return;
+        }
+        if (pn > self.largest) {
+            self.shiftLeft(pn - self.largest);
+            self.largest = pn;
+            self.setBit(0);
+        } else {
+            self.setBit(self.largest - pn);
+        }
+    }
+
+    pub fn buildAckFrameV2(self: *const RecvPacketWindow, ack_delay_us: u64) frame.AckFrameV2 {
+        var out = frame.AckFrameV2{
+            .largest_acknowledged = self.largest,
+            .ack_delay_us = ack_delay_us,
+        };
+        if (!self.has_any) return out;
+
+        const max_d: u32 = @min(WINDOW_BITS - 1, self.largest);
+        var d: u32 = 0;
+        while (d <= max_d and self.hasBit(d)) : (d += 1) {}
+        out.first_ack_range = if (d > 0) d - 1 else 0;
+
+        while (d <= max_d and out.range_count < frame.AckFrameV2.MAX_RANGES) {
+            var gap_zeros: u32 = 0;
+            while (d <= max_d and !self.hasBit(d)) : (d += 1) gap_zeros += 1;
+            if (d > max_d) break;
+            var ones: u32 = 0;
+            while (d <= max_d and self.hasBit(d)) : (d += 1) ones += 1;
+            if (ones == 0 or gap_zeros == 0) break;
+            out.ranges[out.range_count] = .{
+                .gap = gap_zeros - 1,
+                .ack_range_len = ones - 1,
+            };
+            out.range_count += 1;
+        }
+        return out;
+    }
+};
 
 /// QUIC Connection
 ///
@@ -21,6 +112,19 @@ pub const Connection = struct {
     largest_acked_packet: u32,
     has_received_packet: bool = false,
     recv_mask: u64 = 0,
+    recv_window: RecvPacketWindow = .{},
+
+    /// Connection-level flow control (RFC 9000 §4.1)
+    conn_send_max: u64 = 32 * 1024 * 1024,
+    conn_sent_data: u64 = 0,
+    conn_recv_max: u64 = 32 * 1024 * 1024,
+    conn_recv_data: u64 = 0,
+    conn_recv_window_size: u64 = 32 * 1024 * 1024,
+
+    /// Peer CID pool for unlinkable active migration
+    peer_cids: [8]PeerCidEntry = @splat(.{}),
+    active_peer_cid_seq: u64 = 0,
+    next_local_cid_seq: u64 = 1,
 
     /// Connection IDs
     local_conn_id: []const u8,
@@ -52,6 +156,7 @@ pub const Connection = struct {
         errdefer allocator.destroy(stream0);
 
         stream0.* = try Stream.init(allocator, 0);
+        stream0.priority = scheduler.StreamPriority.CONTROL;
         errdefer stream0.deinit();
 
         try streams.put(0, stream0);
@@ -152,8 +257,9 @@ pub const Connection = struct {
         return pn;
     }
 
-    /// Record received packet number in the 61-packet SACK bitmap.
+    /// Record received packet number in both the 61-bit v1 SACK bitmap and 256-bit v2 range window.
     pub fn recordReceivedPacket(self: *Self, packet_number: u32) void {
+        self.recv_window.record(packet_number);
         if (!self.has_received_packet) {
             self.has_received_packet = true;
             self.largest_received_packet = packet_number;
@@ -173,6 +279,51 @@ pub const Connection = struct {
                 self.recv_mask |= (@as(u64, 1) << @intCast(delta));
             }
         }
+    }
+
+    pub fn addPeerCid(self: *Self, seq: u64, cid: [8]u8) void {
+        for (&self.peer_cids) |*e| {
+            if (e.active and e.seq == seq) {
+                e.cid = cid;
+                return;
+            }
+        }
+        for (&self.peer_cids) |*e| {
+            if (!e.active) {
+                e.* = .{ .seq = seq, .cid = cid, .active = true };
+                return;
+            }
+        }
+    }
+
+    pub fn takeUnusedPeerCid(self: *Self) ?PeerCidEntry {
+        for (&self.peer_cids) |*e| {
+            if (e.active and e.seq > self.active_peer_cid_seq) {
+                self.active_peer_cid_seq = e.seq;
+                return e.*;
+            }
+        }
+        return null;
+    }
+
+    pub fn retirePeerCidsPriorTo(self: *Self, seq: u64) void {
+        for (&self.peer_cids) |*e| {
+            if (e.active and e.seq < seq) e.active = false;
+        }
+    }
+
+    pub fn needsConnMaxDataUpdate(self: *const Self) bool {
+        const remaining = self.conn_recv_max -| self.conn_recv_data;
+        return remaining < self.conn_recv_window_size / 2;
+    }
+
+    pub fn slideConnRecvWindow(self: *Self) u64 {
+        self.conn_recv_max = self.conn_recv_data + self.conn_recv_window_size;
+        return self.conn_recv_max;
+    }
+
+    pub fn connSendCredit(self: *const Self) u64 {
+        return self.conn_send_max -| self.conn_sent_data;
     }
 
     /// Encode the SACK sentinel flag and 61-bit receive bitmap.

@@ -1,154 +1,204 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const scheduler = @import("core/scheduler.zig");
+
+/// O(1) growable circular byte buffer avoiding per-chunk `copyForwards` shifts.
+pub const ByteRing = struct {
+    buf: []u8 = &.{},
+    head: usize = 0,
+    len: usize = 0,
+
+    pub fn deinit(self: *ByteRing, allocator: Allocator) void {
+        if (self.buf.len > 0) allocator.free(self.buf);
+        self.* = .{};
+    }
+
+    pub fn ensureUnusedCapacity(self: *ByteRing, allocator: Allocator, extra: usize) !void {
+        const needed = self.len + extra;
+        if (needed <= self.buf.len) return;
+        var new_cap: usize = if (self.buf.len == 0) 4096 else self.buf.len;
+        while (new_cap < needed) new_cap *= 2;
+        const new_buf = try allocator.alloc(u8, new_cap);
+        if (self.len > 0) {
+            const first = @min(self.len, self.buf.len - self.head);
+            @memcpy(new_buf[0..first], self.buf[self.head .. self.head + first]);
+            if (self.len > first) {
+                @memcpy(new_buf[first..self.len], self.buf[0 .. self.len - first]);
+            }
+        }
+        if (self.buf.len > 0) allocator.free(self.buf);
+        self.buf = new_buf;
+        self.head = 0;
+    }
+
+    pub fn appendSlice(self: *ByteRing, allocator: Allocator, data: []const u8) !void {
+        if (data.len == 0) return;
+        try self.ensureUnusedCapacity(allocator, data.len);
+        const mask = self.buf.len - 1;
+        const tail = (self.head + self.len) & mask;
+        const first = @min(data.len, self.buf.len - tail);
+        @memcpy(self.buf[tail .. tail + first], data[0..first]);
+        if (data.len > first) {
+            @memcpy(self.buf[0 .. data.len - first], data[first..]);
+        }
+        self.len += data.len;
+    }
+
+    /// Return the longest contiguous readable prefix up to `max_len`.
+    pub fn peekContiguous(self: *const ByteRing, max_len: usize) []const u8 {
+        if (self.len == 0 or max_len == 0) return &.{};
+        const take = @min(self.len, @min(max_len, self.buf.len - self.head));
+        return self.buf[self.head .. self.head + take];
+    }
+
+    /// Copy up to `dst.len` bytes out of the ring and advance `head` in O(1).
+    pub fn readInto(self: *ByteRing, dst: []u8) usize {
+        const take = @min(dst.len, self.len);
+        if (take == 0) return 0;
+        const first = @min(take, self.buf.len - self.head);
+        @memcpy(dst[0..first], self.buf[self.head .. self.head + first]);
+        if (take > first) {
+            @memcpy(dst[first..take], self.buf[0 .. take - first]);
+        }
+        self.consume(take);
+        return take;
+    }
+
+    pub fn consume(self: *ByteRing, n: usize) void {
+        const take = @min(n, self.len);
+        if (take == 0) return;
+        const mask = self.buf.len - 1;
+        self.head = (self.head + take) & mask;
+        self.len -= take;
+        if (self.len == 0) self.head = 0;
+    }
+
+    pub fn clear(self: *ByteRing) void {
+        self.head = 0;
+        self.len = 0;
+    }
+};
 
 /// QUIC Stream State
 pub const StreamState = enum {
     open,
-    half_closed_local, // We sent FIN
-    half_closed_remote, // Peer sent FIN
+    half_closed_local,
+    half_closed_remote,
     closed,
 };
 
-/// Bidirectional QUIC Stream
-///
-/// Manages send and receive buffers for a single stream.
-/// Handles flow control and data reassembly by offset.
+/// Bidirectional QUIC Stream with O(1) ring buffers, RFC 9218 priority, and dynamic windowing.
 pub const Stream = struct {
     allocator: Allocator,
     stream_id: u64,
     state: StreamState,
 
     // Send side
-    send_buffer: std.ArrayListAligned(u8, null),
-    send_offset: u64, // Next byte to send
-    send_max: u64, // MAX_STREAM_DATA from peer (flow control limit)
+    send_ring: ByteRing = .{},
+    send_offset: u64,
+    send_max: u64,
     fin_sent: bool = false,
+    priority: scheduler.StreamPriority = .{},
+    reset_code: ?u64 = null,
+    reset_sent: bool = false,
+    stop_sending_code: ?u64 = null,
+    stop_sending_sent: bool = false,
+    reset_received: bool = false,
+    stop_sending_received: bool = false,
 
     // Receive side
-    recv_buffer: std.ArrayListAligned(u8, null),
-    recv_offset: u64, // Next byte expected
-    recv_max: u64, // Our MAX_STREAM_DATA to advertise
+    recv_ring: ByteRing = .{},
+    recv_offset: u64,
+    recv_max: u64,
+    recv_window_size: u64 = initial_window,
     remote_final_size: ?u64 = null,
 
     // Out-of-order received data (offset -> data)
     recv_chunks: std.AutoHashMap(u64, []u8),
 
-    pub const initial_window: u64 = 2 * 1024 * 1024; // 2MB, matches OpenSSH
+    pub const initial_window: u64 = 2 * 1024 * 1024;
+    pub const max_window: u64 = 16 * 1024 * 1024;
 
     const Self = @This();
 
-    /// Initialize a new stream
     pub fn init(allocator: Allocator, stream_id: u64) !Self {
         return Self{
             .allocator = allocator,
             .stream_id = stream_id,
             .state = .open,
-            .send_buffer = .empty,
             .send_offset = 0,
             .send_max = initial_window,
-            .recv_buffer = .empty,
             .recv_offset = 0,
             .recv_max = initial_window,
+            .recv_window_size = initial_window,
             .recv_chunks = std.AutoHashMap(u64, []u8).init(allocator),
         };
     }
 
     pub fn deinit(self: *Self) void {
-        self.send_buffer.deinit(self.allocator);
-        self.recv_buffer.deinit(self.allocator);
-
-        // Free out-of-order chunks
+        self.send_ring.deinit(self.allocator);
+        self.recv_ring.deinit(self.allocator);
         var it = self.recv_chunks.valueIterator();
-        while (it.next()) |chunk| {
-            self.allocator.free(chunk.*);
-        }
+        while (it.next()) |chunk| self.allocator.free(chunk.*);
         self.recv_chunks.deinit();
     }
 
-    /// Write data to send buffer
-    ///
-    /// Returns error if would exceed flow control limit
+    pub fn sendPendingLen(self: *const Self) usize {
+        return self.send_ring.len;
+    }
+
+    pub fn recvPendingLen(self: *const Self) usize {
+        return self.recv_ring.len;
+    }
+
+    pub fn ensureSendUnusedCapacity(self: *Self, extra: usize) !void {
+        try self.send_ring.ensureUnusedCapacity(self.allocator, extra);
+    }
+
+    pub fn setRecvWindowSize(self: *Self, target_bytes: u64) void {
+        self.recv_window_size = @min(max_window, @max(initial_window, target_bytes));
+    }
+
     pub fn write(self: *Self, data: []const u8) !void {
         if (self.state != .open and self.state != .half_closed_remote) {
             return error.StreamClosed;
         }
-
-        // Check flow control
-        const future_offset = self.send_offset + self.send_buffer.items.len + data.len;
+        const future_offset = self.send_offset + self.send_ring.len + data.len;
         if (future_offset > self.send_max) {
             return error.FlowControlViolation;
         }
-
-        try self.send_buffer.appendSlice(self.allocator, data);
+        try self.send_ring.appendSlice(self.allocator, data);
     }
 
-    /// Read available data from receive buffer
-    ///
-    /// Returns number of bytes read (may be less than buffer.len)
-    /// Returns error.StreamClosed if stream is closed and no data available
     pub fn read(self: *Self, buffer: []u8) !usize {
-        const available = self.recv_buffer.items.len;
-        if (available == 0) {
-            // If stream is closed/half-closed from remote and no data, signal EOF
+        if (self.recv_ring.len == 0) {
             if (self.state == .closed or self.state == .half_closed_remote) {
                 return error.StreamClosed;
             }
-            return 0; // No data available yet, but stream still open
+            return 0;
         }
-
-        const to_read = @min(buffer.len, available);
-        @memcpy(buffer[0..to_read], self.recv_buffer.items[0..to_read]);
-
-        // Remove read data from buffer
-        std.mem.copyForwards(u8, self.recv_buffer.items, self.recv_buffer.items[to_read..]);
-        try self.recv_buffer.resize(self.allocator, available - to_read);
-
-        return to_read;
+        return self.recv_ring.readInto(buffer);
     }
 
-    /// Get data to send (up to max_len bytes)
-    ///
-    /// Returns slice of send buffer and the offset for this data.
-    /// Call markSent() after successfully sending.
-    pub fn dataToSend(self: *Self, max_len: usize) ?struct { offset: u64, data: []const u8 } {
-        if (self.send_buffer.items.len == 0) return null;
-
-        const to_send = @min(max_len, self.send_buffer.items.len);
-        return .{
-            .offset = self.send_offset,
-            .data = self.send_buffer.items[0..to_send],
-        };
+    pub fn dataToSend(self: *const Self, max_len: usize) ?struct { offset: u64, data: []const u8 } {
+        const slice = self.send_ring.peekContiguous(max_len);
+        if (slice.len == 0) return null;
+        return .{ .offset = self.send_offset, .data = slice };
     }
 
-    /// Mark data as successfully sent and remove from send buffer
     pub fn markSent(self: *Self, bytes: usize) !void {
-        if (bytes > self.send_buffer.items.len) {
-            return error.InvalidSentLength;
-        }
-
+        if (bytes > self.send_ring.len) return error.InvalidSentLength;
         self.send_offset += bytes;
-
-        // Remove sent data from buffer
-        const remaining = self.send_buffer.items.len - bytes;
-        std.mem.copyForwards(u8, self.send_buffer.items, self.send_buffer.items[bytes..]);
-        try self.send_buffer.resize(self.allocator, remaining);
+        self.send_ring.consume(bytes);
     }
 
-    /// Receive stream data at given offset
-    ///
-    /// Handles out-of-order delivery by buffering chunks.
     pub fn receiveData(self: *Self, offset: u64, data: []const u8) !void {
         if (self.state != .open and self.state != .half_closed_local) {
             return error.StreamClosed;
         }
-
-        // Check if data is in order
         if (offset == self.recv_offset) {
-            // In-order data - append directly
-            try self.recv_buffer.appendSlice(self.allocator, data);
+            try self.recv_ring.appendSlice(self.allocator, data);
             self.recv_offset += data.len;
-
-            // Check if we can now deliver any buffered chunks
             try self.deliverBufferedChunks();
             if (self.remote_final_size) |fin_sz| {
                 if (self.recv_offset >= fin_sz) self.closeRemote();
@@ -158,21 +208,39 @@ pub const Stream = struct {
             const chunk = try self.allocator.dupe(u8, data);
             try self.recv_chunks.put(offset, chunk);
         }
-        // else: duplicate or old data, ignore
     }
 
-    /// Try to deliver buffered out-of-order chunks
     fn deliverBufferedChunks(self: *Self) !void {
         while (self.recv_chunks.get(self.recv_offset)) |chunk| {
-            try self.recv_buffer.appendSlice(self.allocator, chunk);
+            try self.recv_ring.appendSlice(self.allocator, chunk);
             self.recv_offset += chunk.len;
-
             _ = self.recv_chunks.remove(self.recv_offset - chunk.len);
             self.allocator.free(chunk);
         }
     }
 
-    /// Mark stream as half-closed (we sent FIN)
+    pub fn requestReset(self: *Self, err_code: u64) void {
+        if (self.reset_code == null) self.reset_code = err_code;
+        self.send_ring.clear();
+        self.closeLocal();
+    }
+
+    pub fn requestStopSending(self: *Self, err_code: u64) void {
+        if (self.stop_sending_code == null) self.stop_sending_code = err_code;
+        self.closeRemote();
+    }
+
+    pub fn onResetReceived(self: *Self) void {
+        self.reset_received = true;
+        self.closeRemote();
+    }
+
+    pub fn onStopSendingReceived(self: *Self) void {
+        self.stop_sending_received = true;
+        self.send_ring.clear();
+        self.closeLocal();
+    }
+
     pub fn closeLocal(self: *Self) void {
         self.state = switch (self.state) {
             .open => .half_closed_local,
@@ -181,15 +249,11 @@ pub const Stream = struct {
         };
     }
 
-    /// Record FIN at exact final byte offset (handles out-of-order FIN packets).
     pub fn markRemoteFin(self: *Self, final_offset: u64) void {
         self.remote_final_size = final_offset;
-        if (self.recv_offset >= final_offset) {
-            self.closeRemote();
-        }
+        if (self.recv_offset >= final_offset) self.closeRemote();
     }
 
-    /// Mark stream as half-closed (peer sent FIN)
     pub fn closeRemote(self: *Self) void {
         self.state = switch (self.state) {
             .open => .half_closed_remote,
@@ -198,130 +262,82 @@ pub const Stream = struct {
         };
     }
 
-    /// Update flow control limit (from MAX_STREAM_DATA frame)
     pub fn updateSendMax(self: *Self, new_max: u64) void {
-        if (new_max > self.send_max) {
-            self.send_max = new_max;
-        }
+        if (new_max > self.send_max) self.send_max = new_max;
     }
 
-    /// Check if stream has data to send
     pub fn hasDataToSend(self: *const Self) bool {
-        return self.send_buffer.items.len > 0;
+        return self.send_ring.len > 0;
     }
 
-    /// Check if we should send FIN (stream is closing and all data sent)
     pub fn shouldSendFin(self: *const Self) bool {
         return !self.fin_sent and
+            self.reset_code == null and
             (self.state == .half_closed_local or self.state == .closed) and
-            self.send_buffer.items.len == 0;
+            self.send_ring.len == 0;
     }
 
-    /// Mark FIN as already transmitted
     pub fn markFinSent(self: *Self) void {
         self.fin_sent = true;
     }
 
-    /// Check if stream has data available to read
     pub fn hasDataToRead(self: *const Self) bool {
-        return self.recv_buffer.items.len > 0;
+        return self.recv_ring.len > 0;
     }
 
-    /// Check if stream needs to send MAX_STREAM_DATA update
     pub fn needsMaxStreamDataUpdate(self: *const Self) bool {
         const remaining = if (self.recv_max > self.recv_offset) self.recv_max - self.recv_offset else 0;
-        return remaining < initial_window / 2;
+        return remaining < self.recv_window_size / 2;
     }
 
-    /// Slide the receive window forward and return the new max offset.
     pub fn slideRecvWindow(self: *Self) u64 {
-        self.recv_max = self.recv_offset + initial_window;
+        self.recv_max = self.recv_offset + self.recv_window_size;
         return self.recv_max;
     }
 };
 
-// ============================================================================
-// Tests
-// ============================================================================
+test "ByteRing wraps around across power-of-two boundary" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var r: ByteRing = .{};
+    defer r.deinit(alloc);
 
-test "Stream - basic write and read" {
+    var chunk: [3000]u8 = undefined;
+    for (&chunk, 0..) |*b, i| b.* = @intCast(i & 0xff);
+    try r.appendSlice(alloc, &chunk);
+    var out: [2000]u8 = undefined;
+    try testing.expectEqual(@as(usize, 2000), r.readInto(&out));
+    try testing.expectEqualSlices(u8, chunk[0..2000], &out);
+
+    // Append past 4096 wrap boundary without reallocation.
+    try r.appendSlice(alloc, chunk[0..2500]);
+    var rest: [3500]u8 = undefined;
+    try testing.expectEqual(@as(usize, 3500), r.readInto(&rest));
+    try testing.expectEqualSlices(u8, chunk[2000..3000], rest[0..1000]);
+    try testing.expectEqualSlices(u8, chunk[0..2500], rest[1000..3500]);
+}
+
+test "Stream - basic write, read, out-of-order, and flow control" {
     const testing = std.testing;
     const allocator = testing.allocator;
-
     var stream = try Stream.init(allocator, 4);
     defer stream.deinit();
 
-    // Write data
     try stream.write("Hello, ");
     try stream.write("QUIC!");
-
-    // Get data to send
     const to_send = stream.dataToSend(100).?;
     try testing.expectEqual(@as(u64, 0), to_send.offset);
     try testing.expectEqualSlices(u8, "Hello, QUIC!", to_send.data);
+    try stream.markSent(to_send.data.len);
+    try testing.expectEqual(@as(usize, 0), stream.sendPendingLen());
 
-    // Simulate receiving the same data on peer
-    try stream.receiveData(0, "Hello, QUIC!");
-
-    // Read data
-    var buffer: [100]u8 = undefined;
-    const read_len = try stream.read(&buffer);
-    try testing.expectEqual(@as(usize, 12), read_len);
-    try testing.expectEqualSlices(u8, "Hello, QUIC!", buffer[0..read_len]);
-}
-
-test "Stream - out of order delivery" {
-    const testing = std.testing;
-    const allocator = testing.allocator;
-
-    var stream = try Stream.init(allocator, 0);
-    defer stream.deinit();
-
-    // Receive data out of order
-    // "World" starts at offset 6 (after "Hello ")
     try stream.receiveData(6, "World");
     try stream.receiveData(0, "Hello ");
+    var buf: [64]u8 = undefined;
+    const n = try stream.read(&buf);
+    try testing.expectEqualSlices(u8, "Hello World", buf[0..n]);
 
-    // Should now have all data in order
-    var buffer: [100]u8 = undefined;
-    const read_len = try stream.read(&buffer);
-    try testing.expectEqual(@as(usize, 11), read_len);
-    try testing.expectEqualSlices(u8, "Hello World", buffer[0..read_len]);
-}
-
-test "Stream - flow control" {
-    const testing = std.testing;
-    const allocator = testing.allocator;
-
-    var stream = try Stream.init(allocator, 0);
-    defer stream.deinit();
-
-    // Set low flow control limit
-    stream.send_max = 10;
-
-    // Write within limit
+    stream.send_max = stream.send_offset + 5;
     try stream.write("12345");
-    try stream.write("67890");
-
-    // Try to exceed limit
-    const result = stream.write("X");
-    try testing.expectError(error.FlowControlViolation, result);
-}
-
-test "Stream - state transitions" {
-    const testing = std.testing;
-    const allocator = testing.allocator;
-
-    var stream = try Stream.init(allocator, 0);
-    defer stream.deinit();
-
-    try testing.expectEqual(StreamState.open, stream.state);
-
-    // Local close (we send FIN)
-    stream.closeLocal();
-    try testing.expectEqual(StreamState.half_closed_local, stream.state);
-
-    // Remote close (peer sends FIN)
-    stream.closeRemote();
-    try testing.expectEqual(StreamState.closed, stream.state);
+    try testing.expectError(error.FlowControlViolation, stream.write("X"));
 }

@@ -1,6 +1,6 @@
 .{
     .name = .libfast,
-    .version = "0.0.19",
+    .version = "0.0.20",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .libsafe = .{
