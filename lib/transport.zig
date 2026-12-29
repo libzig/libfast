@@ -288,9 +288,9 @@ pub const QuicTransport = struct {
     /// Take an unused peer-issued CID for active migration and queue RETIRE_CONNECTION_ID for prior seq.
     pub fn rotateToUnusedPeerCid(self: *Self) ?[8]u8 {
         const entry = self.connection.takeUnusedPeerCid() orelse return null;
-        if (entry.sequence > 0 and self.protocol_version >= 2) {
+        if (entry.seq > 0 and self.protocol_version >= 2) {
             var buf: [16]u8 = undefined;
-            if ((frame.RetireConnectionIdFrame{ .sequence = entry.sequence - 1 }).encodeInto(&buf)) |n| {
+            if ((frame.RetireConnectionIdFrame{ .sequence = entry.seq - 1 }).encodeInto(&buf)) |n| {
                 self.queueControlFrame(buf[0..n]) catch {};
             } else |_| {}
         }
