@@ -720,8 +720,15 @@ pub const QuicTransport = struct {
                     ack_eliciting = true;
                     const dec = frame.StreamFrame.decodeSlice(payload[offset..]) catch return;
                     const sf = dec.frame;
+                    if (self.connection.isStreamReaped(sf.stream_id)) {
+                        offset += dec.consumed;
+                        continue;
+                    }
                     const existed = self.connection.getStream(sf.stream_id) != null;
-                    const stream = self.connection.getOrCreateStream(sf.stream_id) catch return;
+                    const stream = self.connection.getOrCreateStream(sf.stream_id) catch {
+                        offset += dec.consumed;
+                        continue;
+                    };
                     if (!existed and sf.stream_id != 0) {
                         self.new_remote_streams.append(self.allocator, sf.stream_id) catch {};
                     }
@@ -786,8 +793,15 @@ pub const QuicTransport = struct {
                     ack_eliciting = true;
                     const dec = frame.StreamFrame.decodeSlice(payload[offset..]) catch return;
                     const sf = dec.frame;
+                    if (self.connection.isStreamReaped(sf.stream_id)) {
+                        offset += dec.consumed;
+                        continue;
+                    }
                     const existed = self.connection.getStream(sf.stream_id) != null;
-                    const stream = self.connection.getOrCreateStream(sf.stream_id) catch return;
+                    const stream = self.connection.getOrCreateStream(sf.stream_id) catch {
+                        offset += dec.consumed;
+                        continue;
+                    };
                     if (!existed and sf.stream_id != 0) {
                         self.new_remote_streams.append(self.allocator, sf.stream_id) catch {};
                     }
@@ -1048,6 +1062,7 @@ pub const QuicTransport = struct {
     /// Flush queued control, ACK, retransmission, and priority-scheduled stream frames.
     pub fn flush(self: *Self) !void {
         _ = self.checkMultipathFailover();
+        defer _ = self.connection.reapClosedStreams();
         if (self.protocol_version >= 2) {
             return self.flushV2();
         }

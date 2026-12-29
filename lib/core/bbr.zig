@@ -90,7 +90,7 @@ pub const BbrController = struct {
         const mss: u64 = if (max_datagram_size > 1200) max_datagram_size else 1200;
         return .{
             .max_datagram_size = mss,
-            .cwnd = mss * 32,
+            .cwnd = mss * 64,
         };
     }
 
@@ -122,7 +122,7 @@ pub const BbrController = struct {
     pub fn pacingRateBytesPerSec(self: *const BbrController) u64 {
         const bw = self.bandwidthBps();
         const rate: u64 = switch (self.mode) {
-            .startup => (bw * STARTUP_GAIN_NUM) / STARTUP_GAIN_DEN,
+            .startup => @max((bw * STARTUP_GAIN_NUM) / STARTUP_GAIN_DEN, 25 * 1024 * 1024),
             .drain => (bw * DRAIN_GAIN_NUM) / DRAIN_GAIN_DEN,
             .probe_bw => (bw * PROBE_BW_GAINS[self.cycle_idx]) / 8,
             .probe_rtt => bw,
@@ -164,7 +164,8 @@ pub const BbrController = struct {
 
         switch (self.mode) {
             .startup => {
-                if (round_start) {
+                // Only advance startup exit check when pipe is actually filled (not app-limited idle).
+                if (round_start and self.delivered_in_round >= self.cwnd / 2) {
                     const bw = self.bw_filter.best();
                     if (bw >= (self.full_bw * 5) / 4) {
                         self.full_bw = bw;

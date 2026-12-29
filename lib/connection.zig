@@ -126,6 +126,11 @@ pub const Connection = struct {
     active_peer_cid_seq: u64 = 0,
     next_local_cid_seq: u64 = 1,
 
+    /// Recently reaped closed stream IDs so late packets never resurrect closed streams
+    reaped_streams: [512]u64 = @splat(0),
+    reaped_cursor: usize = 0,
+    reaped_count: usize = 0,
+
     /// Connection IDs
     local_conn_id: []const u8,
     remote_conn_id: []const u8,
@@ -206,6 +211,53 @@ pub const Connection = struct {
         return stream_id;
     }
 
+    pub fn isStreamReaped(self: *const Self, stream_id: u64) bool {
+        if (stream_id == 0 or self.reaped_count == 0) return false;
+        const limit = @min(self.reaped_count, self.reaped_streams.len);
+        for (self.reaped_streams[0..limit]) |rid| {
+            if (rid == stream_id) return true;
+        }
+        return false;
+    }
+
+    pub fn activeStreamCount(self: *const Self) usize {
+        var n: usize = 0;
+        var it = self.streams.valueIterator();
+        while (it.next()) |sp| {
+            if (sp.*.state != .closed) n += 1;
+        }
+        return n;
+    }
+
+    /// Reclaim closed streams whose send/recv buffers are fully drained.
+    pub fn reapClosedStreams(self: *Self) usize {
+        var to_reap: [64]u64 = undefined;
+        var n: usize = 0;
+        var it = self.streams.iterator();
+        while (it.next()) |e| {
+            const sid = e.key_ptr.*;
+            if (sid == 0) continue;
+            const s = e.value_ptr.*;
+            const send_done = s.sendPendingLen() == 0 and (s.fin_sent or s.reset_sent);
+            const recv_done = s.recv_ring.len == 0 and s.recv_chunks.count() == 0;
+            if (s.state == .closed and send_done and recv_done) {
+                to_reap[n] = sid;
+                n += 1;
+                if (n >= to_reap.len) break;
+            }
+        }
+        for (to_reap[0..n]) |sid| {
+            if (self.streams.fetchRemove(sid)) |kv| {
+                kv.value.deinit();
+                self.allocator.destroy(kv.value);
+                self.reaped_streams[self.reaped_cursor] = sid;
+                self.reaped_cursor = (self.reaped_cursor + 1) % self.reaped_streams.len;
+                if (self.reaped_count < self.reaped_streams.len) self.reaped_count += 1;
+            }
+        }
+        return n;
+    }
+
     /// Get existing stream or create if it doesn't exist
     ///
     /// Used for accepting peer-initiated streams
@@ -214,6 +266,7 @@ pub const Connection = struct {
         if (self.streams.get(stream_id)) |stream| {
             return stream;
         }
+        if (self.isStreamReaped(stream_id)) return error.StreamClosed;
 
         // Validate stream ID parity
         const is_client_stream = (stream_id % 2) == 0;

@@ -9,7 +9,7 @@ pub const Pacer = struct {
 
     pub fn init(mss: u64) Pacer {
         const m: u64 = if (mss > 1200) mss else 1200;
-        const burst: u64 = m * 12;
+        const burst: u64 = m * 32;
         return .{
             .max_burst_bytes = burst,
             .tokens = burst,
@@ -19,7 +19,7 @@ pub const Pacer = struct {
     pub fn updateRate(self: *Pacer, bytes_per_sec: u64, mss: u64) void {
         const m: u64 = if (mss > 1200) mss else 1200;
         self.rate_bps = if (bytes_per_sec > 256 * 1024) bytes_per_sec else 256 * 1024;
-        self.max_burst_bytes = m * 12;
+        self.max_burst_bytes = m * 32;
         if (self.tokens > self.max_burst_bytes) self.tokens = self.max_burst_bytes;
     }
 
@@ -60,7 +60,7 @@ test "Pacer enforces burst cap and refills smoothly over time" {
     var p = Pacer.init(1200);
     p.updateRate(1_000_000, 1200); // 1 MB/s
     try std.testing.expect(p.canSend(1000, 1200));
-    for (0..12) |_| p.onSent(1000, 1200);
+    for (0..32) |_| p.onSent(1000, 1200);
     try std.testing.expect(!p.canSend(1000, 1200));
     try std.testing.expect(p.nextSendDelayUs(1000, 1200) >= 1000);
     try std.testing.expect(p.canSend(3000, 1200));
