@@ -104,6 +104,7 @@ const SentStreamFrame = struct {
     delivered_time_us: u64,
     path_idx: u8 = 0,
     is_probe: bool = false,
+    is_v2: bool = false,
     fast_retransmit: bool = false,
     encoded: []u8,
 };
@@ -266,6 +267,34 @@ pub const QuicTransport = struct {
 
     pub fn setMultipathMode(self: *Self, mode: MultipathMode) void {
         self.multipath_mode = mode;
+    }
+
+    pub fn setPmtudEnabled(self: *Self, enabled: bool) void {
+        self.pmtud_enabled = enabled;
+        if (!enabled) self.pmtud.onPathChange();
+    }
+
+    pub fn setPaddingEnabled(self: *Self, enabled: bool) void {
+        self.padding_enabled = enabled;
+    }
+
+    pub fn sendPathStatus(self: *Self, path_id: u64, status: frame.PathStatus) !void {
+        if (self.protocol_version < 2) return;
+        var buf: [24]u8 = undefined;
+        const n = try (frame.PathStatusFrame{ .path_id = path_id, .status = status }).encodeInto(&buf);
+        try self.queueControlFrame(buf[0..n]);
+    }
+
+    /// Take an unused peer-issued CID for active migration and queue RETIRE_CONNECTION_ID for prior seq.
+    pub fn rotateToUnusedPeerCid(self: *Self) ?[8]u8 {
+        const entry = self.connection.takeUnusedPeerCid() orelse return null;
+        if (entry.sequence > 0 and self.protocol_version >= 2) {
+            var buf: [16]u8 = undefined;
+            if ((frame.RetireConnectionIdFrame{ .sequence = entry.sequence - 1 }).encodeInto(&buf)) |n| {
+                self.queueControlFrame(buf[0..n]) catch {};
+            } else |_| {}
+        }
+        return entry.cid;
     }
 
     pub fn setStreamPriority(self: *Self, stream_id: u64, urgency: u3, incremental: bool) void {
@@ -583,7 +612,7 @@ pub const QuicTransport = struct {
         }
 
         self.connection.recordReceivedPacket(header.packet_number);
-        try self.processFramesForVersion(payload, src_addr, self.protocol_version >= 2 and header.spin_bit);
+        try self.processFramesForVersion(payload, src_addr, header.spin_bit);
 
         const ack_thresh: u32 = if (self.protocol_version >= 2) 2 else 16;
         if (self.ack_needed and self.packets_since_ack >= ack_thresh) {
@@ -1250,6 +1279,7 @@ pub const QuicTransport = struct {
                     .delivered_at_send = self.total_delivered_bytes,
                     .delivered_time_us = if (self.last_delivered_us > 0) self.last_delivered_us else now_us,
                     .path_idx = @intCast(path_idx),
+                    .is_v2 = true,
                     .encoded = copy,
                 });
                 // Redundant multipath mode duplicates high-priority frames on a second validated path.
@@ -1282,6 +1312,7 @@ pub const QuicTransport = struct {
                             .delivered_time_us = now_us,
                             .path_idx = @intCast(self.primary_path),
                             .is_probe = true,
+                            .is_v2 = true,
                             .encoded = stub,
                         }) catch self.allocator.free(stub);
                     } else |_| {}
@@ -1361,7 +1392,7 @@ pub const QuicTransport = struct {
                     continue;
                 }
                 const path_idx = self.selectTxPath(0);
-                item.pn = try self.sendPacketOnPath(path_idx, item.encoded);
+                item.pn = try self.sendPacketOnPathEx(path_idx, item.encoded, item.is_v2);
                 item.sent_ms = now_ms;
                 item.sent_us = now_us;
                 item.fast_retransmit = false;
@@ -1456,7 +1487,13 @@ pub const QuicTransport = struct {
     }
 
     fn sendPacketOnPath(self: *Self, path_idx: usize, payload: []const u8) !u32 {
-        const dst: posix.sockaddr.storage = if (path_idx < MAX_PATHS and self.paths[path_idx].in_use)
+        return self.sendPacketOnPathEx(path_idx, payload, self.protocol_version >= 2);
+    }
+
+    fn sendPacketOnPathEx(self: *Self, path_idx: usize, payload: []const u8, use_v2: bool) !u32 {
+        const dst: posix.sockaddr.storage = if (path_idx == self.primary_path and self.peer_address != null)
+            self.peer_address.?
+        else if (path_idx < MAX_PATHS and self.paths[path_idx].in_use)
             self.paths[path_idx].addr
         else
             self.peer_address orelse return error.NoPeerAddress;
@@ -1466,7 +1503,7 @@ pub const QuicTransport = struct {
         else
             self.connection.remote_conn_id;
 
-        const pn = try self.sendPacketToAddr(dst, dcid, payload);
+        const pn = try self.sendPacketToAddrEx(dst, dcid, payload, use_v2);
         if (path_idx < MAX_PATHS and self.paths[path_idx].in_use) {
             self.paths[path_idx].packets_sent += 1;
         }
@@ -1474,6 +1511,10 @@ pub const QuicTransport = struct {
     }
 
     fn sendPacketToAddr(self: *Self, addr: posix.sockaddr.storage, dcid: []const u8, payload: []const u8) !u32 {
+        return self.sendPacketToAddrEx(addr, dcid, payload, self.protocol_version >= 2);
+    }
+
+    fn sendPacketToAddrEx(self: *Self, addr: posix.sockaddr.storage, dcid: []const u8, payload: []const u8, use_v2: bool) !u32 {
         if (self.protocol_version >= 2 and self.packets_since_key_update >= KEY_UPDATE_INTERVAL_PKTS) {
             self.crypto.rotateKeys();
             self.packets_since_key_update = 0;
@@ -1484,7 +1525,7 @@ pub const QuicTransport = struct {
         const header = packet.ShortHeader{
             .destination_conn_id = dcid,
             .packet_number = pn,
-            .spin_bit = self.protocol_version >= 2,
+            .spin_bit = use_v2,
             .key_phase = self.crypto.key_phase,
         };
         const header_len = try header.encode(&packet_buffer);
