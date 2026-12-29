@@ -583,7 +583,7 @@ pub const QuicTransport = struct {
         }
 
         self.connection.recordReceivedPacket(header.packet_number);
-        try self.processFrames(payload, src_addr);
+        try self.processFramesForVersion(payload, src_addr, self.protocol_version >= 2 and header.spin_bit);
 
         const ack_thresh: u32 = if (self.protocol_version >= 2) 2 else 16;
         if (self.ack_needed and self.packets_since_ack >= ack_thresh) {
@@ -666,8 +666,12 @@ pub const QuicTransport = struct {
     }
 
     fn processFrames(self: *Self, payload: []const u8, src_addr: ?posix.sockaddr.storage) !void {
+        return self.processFramesForVersion(payload, src_addr, self.protocol_version >= 2);
+    }
+
+    fn processFramesForVersion(self: *Self, payload: []const u8, src_addr: ?posix.sockaddr.storage, use_v2: bool) !void {
         if (payload.len == 0) return;
-        if (self.protocol_version >= 2) {
+        if (use_v2) {
             return self.processFramesV2(payload, src_addr);
         }
         return self.processFramesV1(payload);
@@ -1480,6 +1484,7 @@ pub const QuicTransport = struct {
         const header = packet.ShortHeader{
             .destination_conn_id = dcid,
             .packet_number = pn,
+            .spin_bit = self.protocol_version >= 2,
             .key_phase = self.crypto.key_phase,
         };
         const header_len = try header.encode(&packet_buffer);
